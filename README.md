@@ -110,4 +110,4 @@ robust-deep-hedging/
 
 ## Team
 
-Melek, Moncef Hafiz, Rayen, supervised in the RAO lab (EPFL).
+Melek Fendri, Moncef Hafiz, Rayen Anane, supervised in the RAO lab (EPFL).
