@@ -9,6 +9,7 @@ DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 CSV_PATH = DATA_DIR / "sp500.csv"
 
 TICKER = "^GSPC"
+HORIZON = 30  # trading days per window = option maturity = n_steps of the simulator (WRAP's benchmark)
 START = "1999-01-01"
 END = "2026-01-01"
 
@@ -48,7 +49,7 @@ def period_returns(returns, period):
     return [returns.loc[start:end] for start, end in PERIODS[period]]
 
 
-def make_windows(returns, period, T=20, stride=1):
+def make_windows(returns, period, T=HORIZON, stride=1):
     """Rolling windows of T consecutive returns, never crossing a segment boundary.
 
     Returns an array of shape (n_windows, T) and the start date of each window.

@@ -1,33 +1,43 @@
-"""Simulated market data: WRAP's nonstationary Heston paths with jumps added.
+"""Simulated market data: WRAP's nonstationary Heston benchmark, with optional jumps.
 
 The diffusive part is the nonstationary Heston benchmark of WRAP (code base
 deep-hedging-nonstationary-dro, MIT license, see third_party/WRAP_LICENSE):
 same parameters, same exact Cox-Ingersoll-Ross sampling, same block schedule
-and same random-number streams. With the jump component switched off, this
-module reproduces WRAP's price and variance paths exactly.
+and same random-number streams. Without jumps, this module reproduces WRAP's
+price and variance paths exactly: wrap_only is WRAP's "joint" scenario and
+vol_only is WRAP's "vol_drift" scenario (identical in float32, WRAP's format).
 
-Our addition is a jump component, drawn from a separate random stream so that
-the diffusive paths stay identical to WRAP's. On each day, with probability
-p_b, the log price receives a jump log(1 + J), where J is resampled from the
-historical jump days of the S&P 500 training period. The jump probability grows
-linearly across blocks, like WRAP's drift and variance:
+Our addition is an optional jump component, drawn from a separate random stream
+so that the diffusive paths stay identical to WRAP's. On each day, with
+probability p_b, the log price receives a jump log(1 + J), where J is resampled
+from the historical jump days of the S&P 500 training period. The jump
+probability grows linearly across blocks, like WRAP's drift and variance:
 
     p_b = mu_hat * (1 + (m_max - 1) * b / (n_blocks - 1)),   b = 0, ..., n_blocks - 1.
 
-Jumps are compensated, so they change the risk of each block, not its drift.
+With m_max = 4, the jump part of the variance, p_b * E[J^2], grows by the same
+factor 4 as WRAP's long-run variance (theta: 0.04 -> 0.16). Jumps are
+compensated, so they change the risk of each block, not its drift.
 
-Three scenarios are available:
-    wrap_jumps  WRAP's regime shift (drift 0 -> 0.2, long-run variance 0.04 -> 0.16)
-                plus a jump probability that triples across blocks (default)
-    jumps_only  constant Heston dynamics, only the jump probability changes
-    wrap_only   WRAP's benchmark without jumps (reproduces WRAP's data)
+Each scenario changes a single factor between training and test blocks, except
+the last one:
+
+    wrap_only   drift and variance, as in WRAP, no jumps     (MAIN experiment)
+    jumps_only  jump probability only, Heston dynamics fixed (jump-specific robustness)
+    vol_only    long-run variance only, no drift, no jumps   (which factor matters)
+    wrap_jumps  drift, variance and jump probability          (hardest case)
+
+The adversary (J, D, epsilon, src/jumps.py) is the same in every scenario. In
+wrap_only and vol_only the training data contain no jumps at all: the adversary
+brings what the data lack.
 
 Blocks 0-4 are used for training, block 5 for validation, block 6 for the
 near-future test and block 7 for the far-future test.
 
 Usage:
-    python -m src.simulate                          # scenario wrap_jumps, seed 42
-    python -m src.simulate --scenario jumps_only
+    python -m src.simulate                          # scenario wrap_only, seed 42
+    python -m src.simulate --scenario jumps_only    # needs results/calibration.json (python -m src.jumps)
+    python -m src.simulate --scenario all           # the four scenarios
     python -m src.simulate --seed 43                # one dataset per training seed, as in WRAP
 """
 
@@ -42,6 +52,8 @@ from pathlib import Path
 import numpy as np
 from scipy.stats import norm
 
+from src.data import HORIZON
+
 SIM_DIR = Path(__file__).resolve().parent.parent / "data" / "simulated"
 
 SPLITS = {
@@ -50,6 +62,14 @@ SPLITS = {
     "test_near": (6,),
     "test_far": (7,),
 }
+
+SCENARIOS = {
+    "wrap_only": "drift and variance shift (WRAP), no jumps",
+    "jumps_only": "jump probability shift only",
+    "vol_only": "variance shift only, no jumps",
+    "wrap_jumps": "drift, variance and jump probability shift",
+}
+JUMP_SCENARIOS = ("jumps_only", "wrap_jumps")
 
 KEYS = ["price_paths", "variance_paths", "returns", "jump_flag", "jump_size", "payoff", "block"]
 
@@ -64,7 +84,7 @@ class SimulationConfig:
     xi: float = 0.8
     rho: float = -0.7
     mu: float = 0.0
-    n_steps: int = 30
+    n_steps: int = HORIZON          # 30 trading days, as in WRAP
     dt: float = 1.0 / 365.0
     # Regime shift of WRAP ("joint" scenario): values reached in the last block.
     mu_last: float = 0.2
@@ -74,7 +94,7 @@ class SimulationConfig:
     n_paths_per_block: int = 4000
     # Jump component (our addition).
     jump_prob: float = 0.0101       # historical jump frequency mu_hat, per day
-    max_multiplier: float = 3.0     # jump probability in the last block / first block
+    max_multiplier: float = 4.0     # jump probability in the last block / first block (= theta_last / theta)
     seed: int = 42
 
     def _frac(self, block: int) -> float:
@@ -99,7 +119,9 @@ def scenario_config(scenario: str, **overrides) -> SimulationConfig:
         return replace(base, mu_last=base.mu, theta_last=base.theta)
     if scenario == "wrap_only":
         return replace(base, jump_prob=0.0)
-    raise ValueError("scenario must be 'wrap_jumps', 'jumps_only' or 'wrap_only'")
+    if scenario == "vol_only":
+        return replace(base, mu_last=base.mu, jump_prob=0.0)
+    raise ValueError(f"scenario must be one of {list(SCENARIOS)}, got {scenario!r}")
 
 
 def _spawn_seed(base_seed: int, *parts: object) -> int:
@@ -184,7 +206,8 @@ def simulate(cfg: SimulationConfig, jump_sizes: np.ndarray) -> dict:
     """Simulate all blocks and stack them."""
     blocks = [simulate_block(cfg, b, jump_sizes) for b in range(cfg.n_blocks)]
     data = {k: np.concatenate([blk[k] for blk in blocks]) for k in KEYS}
-    data["block_jump_prob"] = np.array([cfg.block_jump_prob(b) for b in range(cfg.n_blocks)])
+    data["block_jump_prob"] = np.array([cfg.block_jump_prob(b) if cfg.jump_prob > 0 else 0.0
+                                        for b in range(cfg.n_blocks)])
     return data
 
 
@@ -244,7 +267,7 @@ def save(data: dict, cfg: SimulationConfig, scenario: str, jump_sizes: np.ndarra
     return path
 
 
-def load_split(split: str, scenario: str = "wrap_jumps", seed: int = 42, out_dir: Path = SIM_DIR) -> dict:
+def load_split(split: str, scenario: str = "wrap_only", seed: int = 42, out_dir: Path = SIM_DIR) -> dict:
     """Paths of one split ('train', 'val', 'test_near', 'test_far').
 
     'returns' has shape (n_paths, n_steps), like the windows of src.data.
@@ -276,43 +299,58 @@ def summary(data: dict, cfg: SimulationConfig) -> str:
     return "\n".join(lines)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--scenario", default="wrap_jumps", choices=["wrap_jumps", "jumps_only", "wrap_only"])
-    parser.add_argument("--n-paths-per-block", type=int, default=4000)
-    parser.add_argument("--max-multiplier", type=float, default=3.0)
-    parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
-
-    from src.jumps import load_calibration
-
-    try:
-        cal = load_calibration()
-    except FileNotFoundError:
-        raise SystemExit("results/calibration.json not found: run `python -m src.jumps` first.")
-
-    cfg = scenario_config(
-        args.scenario,
-        n_paths_per_block=args.n_paths_per_block,
-        jump_prob=cal["budget"]["mu_hat"],
-        max_multiplier=args.max_multiplier,
-        seed=args.seed,
-    )
-    jump_sizes = historical_jump_sizes(cal["beta"], cal["threshold"])
+def run_scenario(scenario: str, args, cal, cal_error: str) -> None:
+    """Simulate, save and summarize one scenario (only the jump scenarios need the calibration)."""
+    overrides = dict(n_paths_per_block=args.n_paths_per_block, max_multiplier=args.max_multiplier, seed=args.seed)
+    if scenario in JUMP_SCENARIOS:
+        if cal is None:
+            raise SystemExit(f"Scenario {scenario}: {cal_error}")
+        overrides["jump_prob"] = cal["budget"]["mu_hat"]
+        jump_sizes = historical_jump_sizes(cal["beta"], cal["threshold"])
+    else:
+        jump_sizes = np.zeros(0)
+    cfg = scenario_config(scenario, **overrides)
     data = simulate(cfg, jump_sizes)
     diag = shift_diagnostics(data, cfg)
-    path = save(data, cfg, args.scenario, jump_sizes, diag)
+    path = save(data, cfg, scenario, jump_sizes, diag)
 
-    print(f"Scenario {args.scenario}: {cfg.n_blocks} blocks x {cfg.n_paths_per_block} paths, "
-          f"T = {cfg.n_steps} days, seed = {cfg.seed}")
-    print(f"Jump sizes: resampled from {jump_sizes.size} historical jump days "
-          f"(min {jump_sizes.min():.2%}, max {jump_sizes.max():.2%}, mean {jump_sizes.mean():.2%})\n")
+    print(f"=== Scenario {scenario} ({SCENARIOS[scenario]}) ===")
+    print(f"{cfg.n_blocks} blocks x {cfg.n_paths_per_block} paths, T = {cfg.n_steps} days, seed = {cfg.seed}")
+    if jump_sizes.size:
+        print(f"Jump sizes: resampled from {jump_sizes.size} historical jump days "
+              f"(min {jump_sizes.min():.2%}, max {jump_sizes.max():.2%}, mean {jump_sizes.mean():.2%}), "
+              f"jump probability x{cfg.max_multiplier:g} from block 0 to block {cfg.n_blocks - 1}")
+    else:
+        print("No jumps in the data (the adversary will add them).")
+    print()
     print(summary(data, cfg))
     print("\nRegime shift seen by a Black-Scholes delta hedge (CVaR 95% of the hedging loss):")
     print(f"  train {diag['train']:.3f} | val {diag['val']:.3f} | test_near {diag['test_near']:.3f} "
           f"| test_far {diag['test_far']:.3f}")
     print(f"  test_near vs train: {diag['near_vs_train']:+.1%} | test_far vs train: {diag['far_vs_train']:+.1%}")
-    print(f"\nSaved {path.relative_to(path.parents[2])} and its .json metadata")
+    print(f"Saved {path.relative_to(path.parents[2])} and its .json metadata\n")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--scenario", default="wrap_only", choices=[*SCENARIOS, "all"])
+    parser.add_argument("--n-paths-per-block", type=int, default=4000)
+    parser.add_argument("--max-multiplier", type=float, default=4.0)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    from src.jumps import load_calibration
+
+    cal, cal_error = None, ""
+    try:
+        cal = load_calibration(expected_T=SimulationConfig.n_steps)
+    except FileNotFoundError:
+        cal_error = "results/calibration.json not found: run `python -m src.jumps` first."
+    except ValueError as err:
+        cal_error = str(err)
+
+    for scenario in (SCENARIOS if args.scenario == "all" else [args.scenario]):
+        run_scenario(scenario, args, cal, cal_error)
 
 
 if __name__ == "__main__":

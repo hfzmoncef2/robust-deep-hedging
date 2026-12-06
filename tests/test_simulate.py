@@ -3,8 +3,9 @@
 import numpy as np
 import pytest
 
+from src.data import HORIZON
 from src.simulate import (
-    SimulationConfig, cvar, scenario_config, shift_diagnostics, simulate, simulate_block,
+    SCENARIOS, SimulationConfig, cvar, scenario_config, shift_diagnostics, simulate, simulate_block,
 )
 
 JUMPS = np.array([-0.056, -0.025, 0.038])
@@ -44,11 +45,25 @@ def test_block_schedules():
     cfg = cfg_of()
     last = cfg.n_blocks - 1
     assert cfg.block_jump_prob(0) == pytest.approx(0.02)
-    assert cfg.block_jump_prob(last) == pytest.approx(0.06)
+    assert cfg.block_jump_prob(last) == pytest.approx(0.08)
     assert cfg.block_mu(0) == pytest.approx(0.0) and cfg.block_mu(last) == pytest.approx(0.2)
     assert cfg.block_theta(0) == pytest.approx(0.04) and cfg.block_theta(last) == pytest.approx(0.16)
     flat = cfg_of("jumps_only")
     assert flat.block_mu(last) == flat.mu and flat.block_theta(last) == flat.theta
+    vol = cfg_of("vol_only")
+    assert vol.block_mu(last) == vol.mu and vol.block_theta(last) == pytest.approx(0.16) and vol.jump_prob == 0
+
+
+def test_horizon_and_multiplier_match_wrap():
+    """30 steps like WRAP and the windows of src.data; jump variance grows like theta (x4)."""
+    cfg = SimulationConfig()
+    assert cfg.n_steps == HORIZON == 30
+    assert cfg.max_multiplier == pytest.approx(cfg.theta_last / cfg.theta)
+
+
+def test_unknown_scenario():
+    with pytest.raises(ValueError):
+        scenario_config("bad_name")
 
 
 def test_empirical_jump_frequency():
@@ -66,9 +81,21 @@ def test_jump_sizes_come_from_pool():
     assert np.all(blk["jump_size"][~blk["jump_flag"]] == 0)
 
 
-def test_wrap_only_has_no_jumps():
-    blk = simulate_block(cfg_of("wrap_only"), 7, JUMPS)
-    assert not blk["jump_flag"].any()
+@pytest.mark.parametrize("scenario", ["wrap_only", "vol_only"])
+def test_no_jump_scenarios_have_no_jumps(scenario):
+    data = simulate(cfg_of(scenario, n_paths_per_block=200), np.zeros(0))
+    assert not data["jump_flag"].any() and np.all(data["block_jump_prob"] == 0)
+
+
+def test_vol_only_changes_only_the_drift_of_wrap_only():
+    """Same random streams: same variance paths as wrap_only, prices differ only through the drift."""
+    a = simulate_block(cfg_of("wrap_only", n_paths_per_block=200), 7, JUMPS)
+    b = simulate_block(cfg_of("vol_only", n_paths_per_block=200), 7, JUMPS)
+    np.testing.assert_array_equal(a["variance_paths"], b["variance_paths"])
+    dt = SimulationConfig().dt
+    log_ratio = np.log(a["price_paths"][:, 1:] / b["price_paths"][:, 1:])
+    expected = 0.2 * dt * np.arange(1, a["returns"].shape[1] + 1)
+    np.testing.assert_allclose(log_ratio, np.broadcast_to(expected, log_ratio.shape), atol=1e-10)
 
 
 def test_jumps_do_not_change_the_diffusion():
@@ -90,8 +117,13 @@ def test_cvar():
     assert cvar(losses, 0.95) == pytest.approx(np.mean(losses[95:]), rel=0.05)
 
 
-def test_default_scenario_has_a_strong_shift():
-    cfg = cfg_of(n_paths_per_block=4000, jump_prob=0.0101, seed=42)
+@pytest.mark.parametrize("scenario, min_shift", [
+    ("wrap_only", 0.5), ("vol_only", 0.5), ("wrap_jumps", 0.5), ("jumps_only", 0.2),
+])
+def test_every_scenario_has_a_clear_shift(scenario, min_shift):
+    """Test blocks are clearly harder than training blocks for a delta hedge, in every scenario."""
+    assert scenario in SCENARIOS
+    cfg = cfg_of(scenario, n_paths_per_block=4000, jump_prob=0.0101, seed=42)
     diag = shift_diagnostics(simulate(cfg, JUMPS), cfg)
-    assert diag["far_vs_train"] > 0.5
+    assert diag["far_vs_train"] > min_shift and diag["near_vs_train"] > min_shift / 2
     assert diag["train"] < diag["val"] < diag["test_far"]

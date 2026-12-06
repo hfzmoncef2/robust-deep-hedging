@@ -8,28 +8,29 @@ A bank sells an option to a client. To avoid betting on the market, it **hedges*
 
 The problem: the hedger has only seen the past. When the market **jumps** at the worst possible moment, for example a sudden crash or rally right before the option expires, it has no time to react and the bank loses far more than its margin. Such jumps are rare in the data, so the hedger never learned to handle them.
 
-Our idea is to train the hedger against an **adversary**. The adversary takes real 20-day windows of the S&P 500 and inserts a few large jumps (at most `D` per window), chosen among a small set of realistic sizes. Instead of picking a single worst case, it **samples** harmful scenarios from a probability distribution that favours paths where the hedger loses, while penalizing the use of many jumps.
+Our idea is to train the hedger against an **adversary**. The adversary takes 30-day price paths (the maturity of the option) and inserts a few large jumps (at most `D` per path), chosen among a small set of realistic sizes. Instead of picking a single worst case, it **samples** harmful scenarios from a probability distribution that favours paths where the hedger loses, while penalizing the use of many jumps.
 
-Sampling from this distribution is hard: even with 20 days and 3 jump sizes, a window can have tens of millions of possible paths. We use a **GFlowNet**, a neural network that builds a scenario day by day and learns to produce each scenario with the right probability. The central question of the project:
+Sampling from this distribution is hard: with 30 days and 3 jump sizes, a path already has 4,006 possible perturbations for `D = 2`, and more than 100,000 for `D = 3`. We use a **GFlowNet**, a neural network that builds a scenario day by day and learns to produce each scenario with the right probability. The central question of the project:
 
-> Does a GFlowNet sample these adversarial scenarios more accurately, for the same computational cost, than classical methods (MCMC, importance sampling) or a fast first-order method (projected WRAP)? And does it make the hedger more robust out of sample, in particular during the 2008 and 2020 crises?
+> Does a GFlowNet sample these adversarial scenarios more accurately, for the same computational cost, than classical methods (MCMC, importance sampling) or a fast first-order method (projected WRAP)? And does it make the hedger more robust when the market changes?
 
 ## How it works
 
-1. **Data.** Daily closes of the S&P 500 (1999 to 2025), cut into windows of 20 trading days (about one month, the option's maturity).
-2. **Jumps.** A day is a jump when the market moved by more than 3 standard deviations of its recent volatility. From the jump days of the training period, we calibrate the jump sizes, the budget `D` and the parameter that controls how rare jumps are.
-3. **Hedger.** A small neural network that decides each day how much of the index to hold, trained first without perturbations.
-4. **Phase 1, auditor.** The hedger is frozen, and each method (GFlowNet, MCMC, importance sampling, projected WRAP) searches for its failure modes. On small budgets, every path can be listed, so we know the exact answer and can measure each method's error.
-5. **Phase 2, robust training.** The hedger and the sampler are trained alternately.
-6. **Evaluation.** Hedging errors on the held-out periods: the 2008–2009 crisis, 2020 (Covid) and the calmer 2021–2025 period.
+1. **Adversary.** A day of the S&P 500 is a jump when the index moved by more than 3 standard deviations of its recent volatility. From the jump days of the training period (2000–2007 and 2010–2016), we calibrate the jump sizes `J`, the budget `D` and the parameter `ε` that controls how rare jumps are (`src/jumps.py`). These parameters describe *which jumps the hedger must be protected against*, so they are calibrated once and kept fixed in every experiment: the crises and the test data are never used.
+2. **Controlled synthetic markets.** We first work on simulated data, where every parameter is under control (`src/simulate.py`). We use the nonstationary Heston benchmark of WRAP: 8 blocks of 4,000 paths of 30 days, whose market conditions drift from block to block (blocks 0–4 train, 5 validation, 6 near-future test, 7 far-future test). Each scenario changes a single factor:
 
-| Period | Years |
-|---|---|
-| Training | 2000–2007 and 2010–2016 |
-| Validation | 2017–2019 |
-| Test | 2008–2009, 2020, 2021–2025 |
+   | Scenario | What changes from training to test blocks | Question |
+   |---|---|---|
+   | `wrap_only` (**main**) | drift and volatility, as in WRAP; no jumps in the data | robustness to a general regime shift |
+   | `jumps_only` | jump frequency only (×4) | robustness to jumps specifically |
+   | `vol_only` | volatility only | which factor matters |
+   | `wrap_jumps` | all of the above | hardest case |
 
-The crises are held out on purpose: they are never used to calibrate the jumps or to train the hedger.
+   In `wrap_only` and `vol_only`, the training data contain no jumps at all: the adversary brings exactly what the data lack. A simulator step has the same daily volatility as the S&P 500 (about 1.05%), so the jump sizes calibrated on the S&P 500 have the same meaning in both worlds.
+3. **Hedger.** A small neural network that decides each day how much of the underlying to hold, trained first without perturbations (`src/hedger.py`).
+4. **Phase 1, auditor.** The hedger is frozen, and each method (GFlowNet, MCMC, importance sampling, projected WRAP) samples its failure modes. For small budgets, every perturbation can be listed, so we know the exact target distribution and can measure each method's error (`src/enumerate_paths.py`).
+5. **Phase 2, robust training.** The hedger and the sampler are trained alternately, and compared with standard training and with WRAP.
+6. **Evaluation.** Tail risk (CVaR 95%) of the hedging loss on the validation and test blocks, over 5 seeds; then a check on real S&P 500 data, including the 2008–2009 and 2020 crises.
 
 ## Installation
 
@@ -55,16 +56,33 @@ source .venv/bin/activate
 
 ## Usage
 
-Download the data and print a summary of the windows (the data is cached in `data/sp500.csv`, which is not committed):
+Download the S&P 500 data (cached in `data/sp500.csv`, not committed) and calibrate the adversary on the training period. This writes `results/calibration.json` (jump sizes, `D`, `ε`) and a sensitivity table:
 
 ```bash
 python -m src.data
+python -m src.jumps
 ```
 
-Detect jump days and calibrate the jump sizes, the budget `D` and the jump-rarity parameter on the training period (results are saved in `results/`):
+Simulate the synthetic markets (saved in `data/simulated/`, not committed). The main scenario `wrap_only` does not need the S&P 500 data; the jump scenarios need `results/calibration.json`:
 
 ```bash
-python -m src.jumps
+python -m src.simulate                          # main scenario wrap_only, seed 42
+python -m src.simulate --scenario jumps_only
+python -m src.simulate --scenario all           # the four scenarios
+python -m src.simulate --scenario all --seed 43 # one dataset per seed
+```
+
+Load a split in Python:
+
+```python
+from src.simulate import load_split
+train = load_split("train", scenario="wrap_only", seed=42)   # train["returns"] has shape (20000, 30)
+```
+
+Run the tests:
+
+```bash
+python -m pytest tests/
 ```
 
 Reproducing all results of the report (once the pipeline is complete):
@@ -77,13 +95,14 @@ python run.py
 
 ```
 robust-deep-hedging/
-├── data/                    # downloaded data (not committed)
+├── data/                    # downloaded and simulated data (not committed)
 ├── notebooks/               # exploration and figures
 ├── results/                 # calibration and experiment outputs (not committed)
 ├── src/
-│   ├── data.py              # S&P 500 download, returns, 20-day windows
-│   ├── jumps.py             # jump detection and calibration
-│   ├── hedger.py            # hedging network, hedging error and loss
+│   ├── data.py              # S&P 500 download, returns, 30-day windows
+│   ├── jumps.py             # jump detection and calibration of J, D and epsilon
+│   ├── simulate.py          # synthetic markets (WRAP's Heston benchmark, optional jumps)
+│   ├── hedger.py            # hedging network, hedging P&L and loss
 │   ├── enumerate_paths.py   # exact target distribution for small budgets
 │   ├── train.py             # standard and robust training of the hedger
 │   └── samplers/
@@ -91,6 +110,8 @@ robust-deep-hedging/
 │       ├── importance.py    # importance sampling
 │       ├── wrap.py          # projected WRAP (first-order baseline)
 │       └── gflownet.py      # GFlowNet sampler
+├── tests/                   # unit tests (python -m pytest tests/)
+├── third_party/             # license of the WRAP code we adapt
 ├── requirements.txt
 └── run.py                   # reproduces the results of the report
 ```
@@ -100,13 +121,18 @@ robust-deep-hedging/
 | Step | Status |
 |---|---|
 | Data pipeline (`data.py`) | done |
-| Jump detection and calibration (`jumps.py`) | done |
-| Hedger and Black–Scholes reference | in progress |
-| Exact enumeration for small budgets | in progress |
+| Adversary calibration (`jumps.py`) | done |
+| Synthetic markets (`simulate.py`) | done |
+| Hedger and Black–Scholes reference (`hedger.py`) | done, to align with the simulator (CVaR loss, `S0 = 100`) |
+| Exact enumeration for small budgets (`enumerate_paths.py`) | done |
+| GFlowNet (`samplers/gflownet.py`) | done, validated against exact enumeration |
 | MCMC, importance sampling, projected WRAP | to do |
-| GFlowNet | to do |
 | Phase 1 (auditor) and Phase 2 (robust training) | to do |
-| Out-of-sample evaluation and report | to do |
+| Evaluation and report | to do |
+
+## Acknowledgements
+
+The Heston simulator in `src/simulate.py` is adapted from the code of WRAP (Schneider, Looser, Garin, Liu and Kuhn, NeurIPS 2026, arXiv:2610.07162), released under the MIT license (see `third_party/WRAP_LICENSE`). Without jumps, it reproduces WRAP's paths exactly: `wrap_only` is WRAP's `joint` scenario and `vol_only` its `vol_drift` scenario.
 
 ## Team
 
