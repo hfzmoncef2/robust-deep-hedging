@@ -79,6 +79,16 @@ from src.simulate import load_split
 train = load_split("train", scenario="wrap_only", seed=42)   # train["returns"] has shape (20000, 30)
 ```
 
+Use the adversary in Python (every sampler and both training phases go through `Target`):
+
+```python
+from src.adversary import Target, load_returns, loss_scale
+r_train = load_returns("train", scenario="wrap_only")           # tensor (20000, 30)
+target = Target.from_calibration(hedger.loss, lam=1.0, f_scale=loss_scale(hedger.loss, r_train))
+log_r = target.log_reward(r_hat, actions)                       # log R(a), -inf on forbidden paths
+prior = target.sample_prior(r_hat)                              # random jumps: Samples(actions, log_prob)
+```
+
 Run the tests:
 
 ```bash
@@ -102,6 +112,7 @@ robust-deep-hedging/
 │   ├── data.py              # S&P 500 download, returns, 30-day windows
 │   ├── jumps.py             # jump detection and calibration of J, D and epsilon
 │   ├── simulate.py          # synthetic markets (WRAP's Heston benchmark, optional jumps)
+│   ├── adversary.py         # shared interface: shocks, target log R(a), prior sampler, data as tensors
 │   ├── hedger.py            # hedging network, hedging P&L and loss
 │   ├── enumerate_paths.py   # exact target distribution for small budgets
 │   ├── train.py             # standard and robust training of the hedger
@@ -123,6 +134,7 @@ robust-deep-hedging/
 | Data pipeline (`data.py`) | done |
 | Adversary calibration (`jumps.py`) | done |
 | Synthetic markets (`simulate.py`) | done |
+| Shared interface for samplers and training (`adversary.py`) | done |
 | Hedger and Black–Scholes reference (`hedger.py`) | done, to align with the simulator (CVaR loss, `S0 = 100`) |
 | Exact enumeration for small budgets (`enumerate_paths.py`) | done |
 | GFlowNet (`samplers/gflownet.py`) | done, validated against exact enumeration |
