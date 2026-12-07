@@ -89,16 +89,32 @@ log_r = target.log_reward(r_hat, actions)                       # log R(a), -inf
 prior = target.sample_prior(r_hat)                              # random jumps: Samples(actions, log_prob)
 ```
 
+Train one hedger (saved in `results/phase2/`, not committed). ERM is trained first and saves `f_scale`, the mean clean training loss that sets the unit of the loss for the adversary; the robust methods start from it. Phase 2 uses the budget `D = 2` (4,006 paths per window), with `ε` recalibrated for `D = 2`, so that the exact Gibbs target can be enumerated:
+
+```bash
+python -m src.train --scenario wrap_only --method erm --seed 42
+python -m src.train --scenario wrap_only --method erm_ft --seed 42                # control: same steps, no adversary
+python -m src.train --scenario wrap_only --method prior --seed 42                 # random jumps (jump prior)
+python -m src.train --scenario wrap_only --method dro_fixed --temp 0.5 --seed 42  # DRO, paths drawn once against the ERM hedger
+python -m src.train --scenario wrap_only --method dro_exact --temp 0.5 --seed 42  # DRO, exact sampler at every step, lam * eps = 0.5
+```
+
+Every robust method builds one `Target` (shocks, `D`, `ε`, `λ = temperature / ε`, `f_scale`, loss of the hedger being trained) and gets its perturbations from a `Sampler` that returns `Samples`; GFlowNet, MCMC and WRAP plug in the same way.
+
+`f = PL^2` is the reference loss. Because it also penalizes gains, a variant `--loss one_sided` uses `f = max(-PL, 0)^2` with the premium frozen at its ERM value; the control `--method erm_ft --loss one_sided` runs the same number of steps with this loss and no adversary, to separate the effect of the loss from that of robustness.
+
 Run the tests:
 
 ```bash
 python -m pytest tests/
 ```
 
-Reproducing all results of the report (once the pipeline is complete):
+Run Phase 2 end to end: for each seed, simulate the data if missing, train ERM, the controls `erm_ft` and `prior`, and `dro_fixed` and `dro_exact` at each temperature `lam * eps`, select each DRO temperature on the clean validation CVaR 95% of `-PL`, and evaluate every model and Black–Scholes on `val`, `test_near` and `test_far`, clean and attacked (exact target at `lam * eps = 0.1, 0.5, 1`, and worst allowed path). Writes one JSON per model and `results/phase2/summary.csv`:
 
 ```bash
-python run.py
+python run.py                              # wrap_only, seeds 42-46, temperatures 0.1, 0.5, 1
+python run.py --seeds 42 --temps 0.5       # quick run
+python run.py --loss one_sided             # variant, with the erm_ft control
 ```
 
 ## Repository structure
@@ -135,12 +151,14 @@ robust-deep-hedging/
 | Adversary calibration (`jumps.py`) | done |
 | Synthetic markets (`simulate.py`) | done |
 | Shared interface for samplers and training (`adversary.py`) | done |
-| Hedger and Black–Scholes reference (`hedger.py`) | done, to align with the simulator (CVaR loss, `S0 = 100`) |
+| Hedger and Black–Scholes reference (`hedger.py`) | done (price input S_t / S0) |
 | Exact enumeration for small budgets (`enumerate_paths.py`) | done |
 | GFlowNet (`samplers/gflownet.py`) | done, validated against exact enumeration |
 | MCMC, importance sampling, projected WRAP | to do |
-| Phase 1 (auditor) and Phase 2 (robust training) | to do |
-| Evaluation and report | to do |
+| Phase 1 (auditor) | to do |
+| Phase 2, robust training (`train.py`, `samplers/base.py`, `exact.py`, `prior.py`) | done with ERM, `erm_ft`, random jumps, `dro_fixed` and `dro_exact` (`D = 2`), all through `Target`; GFlowNet, MCMC and WRAP plug in through the `Sampler` interface |
+| Evaluation (`evaluate.py`, `run.py`) | done: clean and attacked metrics, Black–Scholes reference |
+| Report | to do |
 
 ## Acknowledgements
 

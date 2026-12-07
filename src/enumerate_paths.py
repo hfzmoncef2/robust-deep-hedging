@@ -35,17 +35,47 @@ def allowed_paths(paths, r_hat, shocks):
     return paths[ok.all(dim=1)]
 
 
+def log_reward(f, paths, f_scale, lam, eps):
+    """log R(a) = (f(a) / f_scale - lam * n(a)) / (lam * eps), n(a) = number of jumps of a."""
+    n = (paths != 0).sum(dim=-1)
+    return (f / f_scale - lam * n) / (lam * eps)
+
+
 def exact_target(r_hat, paths, shocks, hedger, f_scale, lam, eps):
     """Exact Gibbs target P*(a) = exp(log R(a) - log Z) on the allowed paths of one window.
 
-    log R(a) = (f(a) / f_scale - lam * n(a)) / (lam * eps), with f = hedger.loss = PL^2
-    and n(a) the number of jumps. Returns P of shape (n_paths,) and the scalar log Z.
+    f = hedger.loss = PL^2. Returns P of shape (n_paths,) and the scalar log Z.
     """
     with torch.no_grad():
         returns = r_hat + shocks[paths]
         f = hedger.loss(returns)
-    n = (paths != 0).sum(dim=1)
-    log_R = (f / f_scale - lam * n) / (lam * eps)
+    log_R = log_reward(f, paths, f_scale, lam, eps)
     log_Z = torch.logsumexp(log_R, dim=0)
     P = torch.exp(log_R - log_Z)
     return P, log_Z
+
+
+class PathCache:
+    """Allowed paths of a window, cached by the set of (day, jump) pairs the -20% floor forbids.
+
+    Windows with the same forbidden pairs share one tensor, so the enumeration
+    (113,626 x 30 for T = 30, D = 3) is stored once, not once per window.
+    """
+
+    def __init__(self, T, D, shocks):
+        self.shocks = torch.as_tensor(shocks, dtype=torch.float64)
+        self.all_paths = torch.as_tensor(enumerate_paths(T, D, len(self.shocks) - 1))
+        self._cache = {}
+
+    def __call__(self, r_hat):
+        """Allowed paths (n_paths, T) of one window r_hat (T,)."""
+        r_hat = torch.as_tensor(r_hat, dtype=torch.float64)
+        forbidden = r_hat[:, None] + self.shocks[None, 1:] < MIN_RETURN
+        key = tuple(forbidden.flatten().tolist())
+        if key not in self._cache:
+            self._cache[key] = (
+                self.all_paths
+                if not forbidden.any()
+                else allowed_paths(self.all_paths, r_hat, self.shocks)
+            )
+        return self._cache[key]

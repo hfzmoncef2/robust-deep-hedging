@@ -65,6 +65,15 @@ def test_no_lookahead():
     torch.testing.assert_close(model(a)[:, :3], model(b)[:, :3])
 
 
+def test_positions_do_not_depend_on_S0():
+    torch.manual_seed(3)
+    r = torch.randn(8, 30) * .01
+    small = Hedger(.02, S0=1.)
+    large = Hedger(2., S0=100.)
+    large.policy.load_state_dict(small.policy.state_dict())
+    torch.testing.assert_close(small(r), large(r))
+
+
 def test_bs():
     prices = torch.ones(2, 21)
     sigma = .2
