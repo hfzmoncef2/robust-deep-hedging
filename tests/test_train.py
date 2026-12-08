@@ -102,7 +102,7 @@ def test_danskin_gradient():
         * EPS
         * f_scale
         * torch.logsumexp(
-            log_reward(hedger.loss(w + target.shocks[p]), p, f_scale, LAM, EPS), 0
+            log_reward(w, p, target.shocks, hedger, f_scale, LAM, EPS), 0
         )
         for w, p in zip(r_hat, paths)
     )
@@ -240,9 +240,8 @@ def test_one_sided_target():
         .square()
         .detach()
     )
-    torch.testing.assert_close(
-        log_p[0].exp(), torch.softmax(log_reward(f, paths[0], 1.3, LAM, EPS), 0)
-    )
+    n = (paths[0] != 0).sum(-1)
+    torch.testing.assert_close(log_p[0].exp(), torch.softmax((f / 1.3 - LAM * n) / (LAM * EPS), 0))
 
 
 def test_one_sided_freezes_premium_and_has_own_f_scale():
