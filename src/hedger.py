@@ -74,8 +74,10 @@ def hedging_pnl(prices, positions, premium, K, transaction_cost=0.001):
 
 
 class Hedger(nn.Module):
-    """Shared MLP policy with inputs (t/T, S_t, previous position).
+    """Shared MLP policy with inputs (t/T, S_t / S0, previous position).
 
+    The price enters as S_t / S0 so that its scale does not depend on S0
+    (raw S_t = 100 would drown the other two inputs).
     p_init must be calibrated on the clean training set before construction.
     S0 and K are configurable; K defaults to S0 (at-the-money call).
     """
@@ -106,7 +108,7 @@ class Hedger(nn.Module):
         positions = []
         for t in range(T):
             time = torch.full_like(previous, t / T)
-            features = torch.stack((time, prices[:, t], previous), dim=1)
+            features = torch.stack((time, prices[:, t] / self.S0, previous), dim=1)
             previous = self.policy(features).squeeze(-1)
             positions.append(previous)
         return torch.stack(positions, dim=1)
