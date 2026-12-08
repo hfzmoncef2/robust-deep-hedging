@@ -35,6 +35,16 @@ def allowed_paths(paths, r_hat, shocks):
     return paths[ok.all(dim=1)]
 
 
+def log_reward(r_hat, paths, shocks, hedger,
+               f_scale, lam, eps):
+
+    returns = r_hat + shocks[paths]
+    f = hedger.loss(returns)
+    n = (paths != 0).sum(dim=-1)
+
+    return (f / f_scale - lam * n) / (lam * eps)
+
+
 def exact_target(r_hat, paths, shocks, hedger, f_scale, lam, eps):
     """Exact Gibbs target P*(a) = exp(log R(a) - log Z) on the allowed paths of one window.
 
@@ -42,10 +52,10 @@ def exact_target(r_hat, paths, shocks, hedger, f_scale, lam, eps):
     and n(a) the number of jumps. Returns P of shape (n_paths,) and the scalar log Z.
     """
     with torch.no_grad():
-        returns = r_hat + shocks[paths]
-        f = hedger.loss(returns)
-    n = (paths != 0).sum(dim=1)
-    log_R = (f / f_scale - lam * n) / (lam * eps)
+        log_R = log_reward(r_hat, paths, shocks,
+                           hedger, f_scale, lam, eps)
+
     log_Z = torch.logsumexp(log_R, dim=0)
     P = torch.exp(log_R - log_Z)
+
     return P, log_Z

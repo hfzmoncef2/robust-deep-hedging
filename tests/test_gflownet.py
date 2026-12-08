@@ -138,7 +138,7 @@ def test_untrained_policy_sums_to_one():
     actions = torch.as_tensor(PATHS)
     with torch.no_grad():
         _, log_pf = rollout(model, R_HAT.repeat(len(PATHS), 1), actions=actions)
-    assert torch.isclose(log_pf.exp().sum(), torch.tensor(1.0), atol=1e-5)
+    assert torch.isclose(log_pf.exp().sum(), log_pf.new_tensor(1.0), atol=1e-5)
 
 
 def test_forbidden_path_has_zero_probability():
@@ -211,7 +211,7 @@ def test_allowed_paths_follow_floor():
 
 def test_shared_tb_matches_exact_target_on_each_window():
     model = untrained_model()
-    train(model, WINDOWS, toy_log_reward_fn, steps=2000)
+    train(model, WINDOWS, toy_log_reward_fn, steps=4000)
     print(f"\n{'window':<8}{'paths':>6}{'TV':>9}{'KL':>10}{'b':>9}{'log Z':>9}")
     for i, w in enumerate(WINDOWS):
         tv, kl, b, log_z, n = compare_with_exact(model, w)
