@@ -226,3 +226,4 @@ data/*
 !data/.gitkeep
 results/*
 !results/.gitkeep
+.DS_Store
