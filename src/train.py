@@ -14,10 +14,14 @@ Methods:
     prior      random jumps from the prior P0 (lam -> infinity)
     dro_fixed  paths drawn once from P* against the ERM hedger, then kept fixed (augmented dataset)
     dro_exact  paths drawn from P* against the current hedger at every step (exact enumeration)
+    dro_gfn    paths from the GFlowNet, warm-started on the ERM hedger and retrained along (our method)
+    dro_mcmc   paths from short Metropolis-Hastings chains against the current hedger
+    dro_wrap   projected WRAP: first-order worst jumps against the current hedger (deterministic)
 
 Usage:
     python -m src.train --scenario wrap_only --method erm --seed 42
-    python -m src.train --method dro_exact --temp 0.5 --seed 42
+    python -m src.train --method dro_exact --temp 2 --seed 42
+    python -m src.train --method dro_gfn --temp 2 --seed 42
     python -m src.train --method dro_exact --temp 0.5 --loss one_sided   # variant, premium frozen
 """
 
@@ -35,12 +39,13 @@ from src.hedger import Hedger, initial_premium
 from src.jumps import calibrate_epsilon, load_calibration
 from src.samplers.base import NoShockSampler
 from src.samplers.exact import ExactSampler
+from src.samplers.phase2 import GFlowNetSampler, MCMCSampler, WRAPSampler
 from src.samplers.prior import PriorSampler
 from src.simulate import load_split
 
 OUT_DIR = Path(__file__).resolve().parent.parent / "results" / "phase2"
-METHODS = ("erm", "erm_ft", "prior", "dro_fixed", "dro_exact")
-TEMP_METHODS = ("dro_fixed", "dro_exact")  # the methods whose adversary depends on lam
+METHODS = ("erm", "erm_ft", "prior", "dro_fixed", "dro_exact", "dro_gfn", "dro_mcmc", "dro_wrap")
+TEMP_METHODS = ("dro_fixed", "dro_exact", "dro_gfn", "dro_mcmc", "dro_wrap")  # adversary depends on lam
 N_MONITOR = 512  # windows used to monitor the validation loss and the share of PL > 0
 
 # Per-path loss as a function of the P&L. "squared" (PL^2) is the reference;
@@ -88,6 +93,11 @@ class TrainConfig:
     n_samples: int = 8  # perturbations per window
     update_every: int = 1  # call sampler.update(target) every k steps
     exact_expectation: bool = False  # dro_exact only: E_{P*}[f] instead of samples
+    # Approximate samplers (src.samplers.phase2)
+    mcmc_steps: int = 50  # dro_mcmc: transitions per chain, one chain per row
+    gfn_pretrain_steps: int = 2000  # dro_gfn: trajectory-balance steps against the ERM hedger
+    gfn_steps_per_update: int = 1  # dro_gfn: steps after each hedger update
+    gfn_hidden: int = 128
 
     def tag(self):
         base = f"{self.scenario}_seed{self.seed}"
@@ -367,6 +377,7 @@ def train_robust(cfg, sampler, target, hedger, data=None, out_dir=OUT_DIR):
         "best_epoch": best_epoch,
         "epochs_run": len(history),
         "draw_seconds": draw_seconds,
+        "sampler_loss_evaluations": getattr(sampler, "n_loss_evaluations", None),
         "seconds": time.time() - start,
         "history": history,
     }
@@ -380,7 +391,15 @@ def make_sampler(cfg):
         return NoShockSampler()
     if cfg.method == "prior":
         return PriorSampler()
-    if cfg.method in TEMP_METHODS:
+    if cfg.method == "dro_gfn":
+        return GFlowNetSampler(load_data(cfg)["train"], hidden=cfg.gfn_hidden,
+                               pretrain_steps=cfg.gfn_pretrain_steps,
+                               steps_per_update=cfg.gfn_steps_per_update)
+    if cfg.method == "dro_mcmc":
+        return MCMCSampler(cfg.mcmc_steps)
+    if cfg.method == "dro_wrap":
+        return WRAPSampler()
+    if cfg.method in ("dro_fixed", "dro_exact"):
         return ExactSampler()
     raise ValueError(f"method must be one of {METHODS}, got {cfg.method!r}")
 

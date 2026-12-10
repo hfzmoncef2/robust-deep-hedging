@@ -23,7 +23,7 @@ from src.samplers.exact import MAX_PATHS_PER_CALL, ExactSampler, with_losses
 from src.simulate import cvar
 from src.train import LOSSES
 
-ATTACK_TEMPS = (0.1, 0.5, 1.0)  # lam * eps of the evaluation adversaries, the same for every method
+ATTACK_TEMPS = (0.5, 2.0, 5.0)  # lam * eps of the evaluation adversaries, the same for every method
 N_ATTACK = 1000  # windows per split for the attacked metrics (the first ones, fixed)
 MIN_MASS = 1e-12  # paths with a smaller P*(a) are left out of the CVaR of -PL (memory at D = 3)
 SPLITS = ("val", "test_near", "test_far")

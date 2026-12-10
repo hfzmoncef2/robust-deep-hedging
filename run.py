@@ -2,16 +2,18 @@
 
 For each seed: simulate the dataset if missing, train ERM (PL^2, it fixes the
 premium and f_scale), the controls erm_ft and prior once (they do not depend on
-lam), and dro_fixed and dro_exact at each temperature lam * eps. Every model and
+lam), and the DRO methods (dro_fixed, dro_exact, dro_gfn, dro_mcmc, dro_wrap, or
+those given with --methods) at each temperature lam * eps. Every model and
 Black-Scholes is evaluated on val, test_near and test_far, clean and attacked at
-lam * eps = 0.1, 0.5 and 1. The temperature of each DRO method is chosen on the
+lam * eps = 0.5, 2 and 5. The temperature of each DRO method is chosen on the
 clean validation CVaR 95% of the shortfall -PL. Writes one JSON per model and the
 summary CSV files in results/phase2/.
 
 Usage:
-    python run.py                                       # PL^2, seeds 42-46, temperatures 0.1, 0.5, 1
-    python run.py --seeds 42 --temps 0.5                # quick run
-    python run.py --loss one_sided --seeds 42 43 44 --temps 0.5   # variant at the chosen temperature
+    python run.py                                       # PL^2, seeds 42-46, temperatures 0.5, 2, 5
+    python run.py --seeds 42 --temps 2                  # quick run
+    python run.py --seeds 42 --temps 2 --methods dro_gfn dro_exact   # only some DRO methods
+    python run.py --loss one_sided --seeds 42 43 44 --temps 2   # variant at the chosen temperature
 """
 
 import argparse
@@ -41,7 +43,7 @@ from src.train import (
 )
 
 SEEDS = (42, 43, 44, 45, 46)
-TEMPS = (0.1, 0.5, 1.0)
+TEMPS = (0.5, 2.0, 5.0)
 INFO_COLUMNS = (
     "scenario",
     "seed",
@@ -69,7 +71,7 @@ def ensure_data(scenario, seed):
         subprocess.run(cmd, check=True)
 
 
-def run_seed(scenario, seed, temps, loss="squared"):
+def run_seed(scenario, seed, temps, loss="squared", methods=TEMP_METHODS):
     """Train and evaluate every method for one seed. Returns the paths of the evaluation files."""
     base = TrainConfig(scenario=scenario, seed=seed, loss=loss)
     ensure_data(scenario, seed)
@@ -88,7 +90,7 @@ def run_seed(scenario, seed, temps, loss="squared"):
         ("erm_ft", None): run(replace(base, method="erm_ft"))[0],
         ("prior", None): run(replace(base, method="prior"))[0],
     }
-    for method in TEMP_METHODS:
+    for method in methods:
         for temp in temps:
             models[(method, temp)] = run(replace(base, method=method, temp=temp))[0]
 
@@ -150,12 +152,13 @@ def main():
     parser.add_argument("--seeds", type=int, nargs="+", default=list(SEEDS))
     parser.add_argument("--temps", type=float, nargs="+", default=list(TEMPS))
     parser.add_argument("--loss", default="squared", choices=list(LOSSES))
+    parser.add_argument("--methods", nargs="+", default=list(TEMP_METHODS), choices=list(TEMP_METHODS))
     args = parser.parse_args()
 
     files = []
     for seed in args.seeds:
         start = time.time()
-        files += run_seed(args.scenario, seed, args.temps, args.loss)
+        files += run_seed(args.scenario, seed, args.temps, args.loss, args.methods)
         print(f"seed {seed}: {(time.time() - start) / 60:.1f} min")
     best = summarize(files)
     print(f"Temperatures chosen on validation (CVaR 95% of -PL): {best}")

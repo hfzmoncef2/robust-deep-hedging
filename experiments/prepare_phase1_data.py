@@ -12,9 +12,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--dataset', choices=['historical','simulated'], required=True)
     p.add_argument('--out', required=True)
-    p.add_argument('--T', type=int, default=20)
+    p.add_argument('--T', type=int, default=30)
     p.add_argument('--stride', type=int, default=1)
-    p.add_argument('--scenario', default='wrap_jumps')
+    p.add_argument('--scenario', default='wrap_only')
     p.add_argument('--simulation-seed', type=int, default=42)
     c = p.parse_args()
     if c.dataset == 'historical':

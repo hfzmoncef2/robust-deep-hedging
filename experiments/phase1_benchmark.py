@@ -359,8 +359,8 @@ def main():
     p.add_argument('--save-models',action='store_true');p.add_argument('--save-references',action=argparse.BooleanOptionalAction,default=True);p.add_argument('--out',default='results/phase1');p.add_argument('--device',default='cpu');p.add_argument('--dtype',choices=['float32','float64'],default='float32')
     p.add_argument('--benchmarks',nargs='+',choices=['1','2','3','4'],default=['1','2','3','4'])
     for k,v in dict(windows=30,generalization_windows=100,window_seed=42,hidden=64,batch=64,eval_batch=256,samples=10000,burn=100,exact_limit=500000,reference_samples=100000,reference_burn=2000,reference_chains=4,scalability_budget=16384,mcmc_max_transitions=2000000,hedger_hidden=32).items():p.add_argument('--'+k.replace('_','-'),type=int,default=v)
-    for k,v in dict(lr=.001,lr_z=.01,explore=.1,swap=.2,temperature=.5,S0=1.,transaction_cost=.001).items():p.add_argument('--'+k.replace('_','-'),type=float,default=v)
-    p.add_argument('--K',type=float);p.add_argument('--budgets',type=int,nargs='+',default=[256,1024,4096,16384,65536]);p.add_argument('--Ds',type=int,nargs='+',default=[1,2,3,4,5,6]);p.add_argument('--seeds',type=int,nargs='+',default=[42,43,44]);p.add_argument('--temperatures',type=float,nargs='+',default=[.1,.5,1.]);p.add_argument('--accuracy-D',type=int);p.add_argument('--generalization-D',type=int);p.add_argument('--amortization-budgets',type=int,nargs='+');p.add_argument('--target-tv',type=float,nargs='+',default=[.1,.2,.3]);p.add_argument('--f-scale',type=float);p.add_argument('--tuning',help='separate tuning .npy, optional');p.add_argument('--tune-windows',type=int,default=6);p.add_argument('--tune-budget',type=int,default=4096)
+    for k,v in dict(lr=.001,lr_z=.01,explore=.1,swap=.2,temperature=2.,S0=100.,transaction_cost=.001).items():p.add_argument('--'+k.replace('_','-'),type=float,default=v)
+    p.add_argument('--K',type=float);p.add_argument('--budgets',type=int,nargs='+',default=[256,1024,4096,16384,65536]);p.add_argument('--Ds',type=int,nargs='+',default=[1,2,3,4,5,6]);p.add_argument('--seeds',type=int,nargs='+',default=[42,43,44]);p.add_argument('--temperatures',type=float,nargs='+',default=[.5,2.,5.]);p.add_argument('--accuracy-D',type=int);p.add_argument('--generalization-D',type=int);p.add_argument('--amortization-budgets',type=int,nargs='+');p.add_argument('--target-tv',type=float,nargs='+',default=[.1,.2,.3]);p.add_argument('--f-scale',type=float);p.add_argument('--tuning',help='separate tuning .npy, optional');p.add_argument('--tune-windows',type=int,default=6);p.add_argument('--tune-budget',type=int,default=4096)
     c=p.parse_args(); dtype=getattr(torch,c.dtype)
     if min(c.budgets+[c.scalability_budget,c.samples,c.batch,c.eval_batch,c.mcmc_max_transitions])<1:raise ValueError('budgets and sample sizes must be positive')
     if min(c.temperatures+[c.temperature])<=0:raise ValueError('temperatures must be positive')
@@ -377,10 +377,17 @@ def main():
             if d!=emp:print(f'{k}: D_emp={emp} exceeds exact limit; using D={d} for distribution benchmark')
             setattr(c,k,d)
     if any(d<0 or d>train.shape[1] for d in c.Ds+[c.accuracy_D,c.generalization_D]):raise ValueError('D outside horizon')
+    # The hedger settings must be those of the run that trained the checkpoint (src.train saves them
+    # next to it): a hedger trained with S0 = 100 and loaded with S0 = 1 gives meaningless losses.
+    meta=Path(c.checkpoint).with_suffix('.json'); info=json.loads(meta.read_text()) if meta.exists() else {}
+    for k,key in [('S0','S0'),('K','K'),('transaction_cost','transaction_cost'),('hedger_hidden','hidden_dim')]:
+        if key in info.get('config',{}):setattr(c,k,info['config'][key])
     h=Hedger(0,S0=c.S0,K=c.K,transaction_cost=c.transaction_cost,hidden_dim=c.hedger_hidden).to(device=c.device,dtype=dtype)
     state=torch.load(c.checkpoint,map_location=c.device,weights_only=True);h.load_state_dict(state.get('model_state_dict',state.get('state_dict',state)));h.eval();h.requires_grad_(False)
     with torch.no_grad():scale=c.f_scale if c.f_scale is not None else float(torch.cat([h.loss(x) for x in train.split(c.eval_batch)]).double().mean())
     if not math.isfinite(scale) or scale<=0:raise ValueError('invalid f_scale')
+    if c.f_scale is None and 'f_scale' in info and abs(scale/info['f_scale']-1)>1e-3:
+        raise ValueError(f"f_scale {scale:.4f} differs from the training run's {info['f_scale']:.4f}: wrong hedger settings or train data")
     out=Path(c.out);out.mkdir(parents=True,exist_ok=True)
     if c.tuning:
         tuning=torch.as_tensor(np.load(c.tuning),dtype=dtype,device=c.device)
