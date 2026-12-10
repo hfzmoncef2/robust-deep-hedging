@@ -95,11 +95,14 @@ Train one hedger (saved in `results/phase2/`, not committed). ERM is trained fir
 python -m src.train --scenario wrap_only --method erm --seed 42
 python -m src.train --scenario wrap_only --method erm_ft --seed 42                # control: same steps, no adversary
 python -m src.train --scenario wrap_only --method prior --seed 42                 # random jumps (jump prior)
-python -m src.train --scenario wrap_only --method dro_fixed --temp 0.5 --seed 42  # DRO, paths drawn once against the ERM hedger
-python -m src.train --scenario wrap_only --method dro_exact --temp 0.5 --seed 42  # DRO, exact sampler at every step, lam * eps = 0.5
+python -m src.train --scenario wrap_only --method dro_fixed --temp 5 --seed 42    # DRO, paths drawn once against the ERM hedger
+python -m src.train --scenario wrap_only --method dro_exact --temp 5 --seed 42    # DRO, exact sampler at every step, lam * eps = 5
+python -m src.train --scenario wrap_only --method dro_gfn --temp 5 --seed 42      # DRO, GFlowNet adversary (our method)
+python -m src.train --scenario wrap_only --method dro_mcmc --temp 5 --seed 42     # DRO, short MCMC chains
+python -m src.train --scenario wrap_only --method dro_wrap --temp 5 --seed 42     # DRO, projected WRAP (first-order)
 ```
 
-Every robust method builds one `Target` (shocks, `D`, `ε`, `λ = temperature / ε`, `f_scale`, loss of the hedger being trained) and gets its perturbations from a `Sampler` that returns `Samples`; GFlowNet, MCMC and WRAP plug in the same way.
+Every robust method builds one `Target` (shocks, `D`, `ε`, `λ = temperature / ε`, `f_scale`, loss of the hedger being trained) and gets its perturbations from a `Sampler` that returns `Samples`. The GFlowNet, MCMC and projected WRAP samplers of Phase 2 are in `src/samplers/phase2.py`: the GFlowNet is warm-started against the ERM hedger and retrained along with the hedger.
 
 `f = PL^2` is the reference loss. Because it also penalizes gains, a variant `--loss one_sided` uses `f = max(-PL, 0)^2` with the premium frozen at its ERM value; the control `--method erm_ft --loss one_sided` runs the same number of steps with this loss and no adversary, to separate the effect of the loss from that of robustness.
 
@@ -109,12 +112,30 @@ Run the tests:
 python -m pytest tests/
 ```
 
-Run Phase 2 end to end: for each seed, simulate the data if missing, train ERM, the controls `erm_ft` and `prior`, and `dro_fixed` and `dro_exact` at each temperature `lam * eps`, select each DRO temperature on the clean validation CVaR 95% of `-PL`, and evaluate every model and Black–Scholes on `val`, `test_near` and `test_far`, clean and attacked (exact target at `lam * eps = 0.1, 0.5, 1`, and worst allowed path). Writes one JSON per model and `results/phase2/summary.csv`:
+Run Phase 1 (the hedger is frozen; each sampler is compared with the exact target at equal numbers of hedger evaluations), then draw its figure:
 
 ```bash
-python run.py                              # wrap_only, seeds 42-46, temperatures 0.1, 0.5, 1
-python run.py --seeds 42 --temps 0.5       # quick run
-python run.py --loss one_sided             # variant, with the erm_ft control
+python -m experiments.prepare_phase1_data --dataset simulated --out data/phase1
+python -m experiments.phase1_benchmark --train data/phase1/train.npy --val data/phase1/val.npy \
+  --checkpoint results/phase2/wrap_only_seed42_erm.pt --calibration results/calibration.json \
+  --benchmarks 1 --accuracy-D 2 --windows 10 --budgets 1024 4096 16384 \
+  --seeds 42 43 --temperatures 2 --out results/phase1
+python experiments/make_phase1_fig.py results/phase1/summary.csv results/phase1_temp5/summary.csv
+```
+
+Run Phase 2 end to end: for each seed, simulate the data if missing, train ERM, the controls `erm_ft` and `prior`, and the DRO methods at each temperature `lam * eps`, select each DRO temperature on the clean validation CVaR 95% of `-PL`, and evaluate every model and Black–Scholes on `val`, `test_near` and `test_far`, clean and attacked (exact target at `lam * eps = 0.5, 2, 5`, and worst allowed path). Writes one JSON per model and `results/phase2/summary.csv`:
+
+```bash
+python run.py                                                        # wrap_only, seeds 42-46, temperatures 0.5, 2, 5
+python run.py --seeds 42 43 44 45 46 --temps 5 --methods dro_exact dro_gfn dro_mcmc dro_wrap
+python run.py --seeds 42 --temps 5                                   # quick run
+python run.py --loss one_sided                                       # variant, with the erm_ft control
+```
+
+Then draw the Phase 2 figure (% change against ERM, mean ± s.e. over seeds, paired by seed):
+
+```bash
+python experiments/make_phase2_fig.py                                # reads results/phase2/summary_all.csv, split test_far
 ```
 
 ## Repository structure
@@ -122,6 +143,8 @@ python run.py --loss one_sided             # variant, with the erm_ft control
 ```
 robust-deep-hedging/
 ├── data/                    # downloaded and simulated data (not committed)
+├── experiments/             # Phase 1 benchmark, data preparation and figure scripts
+├── figures/                 # report figures (phase1_accuracy, phase2_robustness)
 ├── notebooks/               # exploration and figures
 ├── results/                 # calibration and experiment outputs (not committed)
 ├── src/
@@ -132,11 +155,17 @@ robust-deep-hedging/
 │   ├── hedger.py            # hedging network, hedging P&L and loss
 │   ├── enumerate_paths.py   # exact target distribution for small budgets
 │   ├── train.py             # standard and robust training of the hedger
+│   ├── evaluate.py          # clean and attacked evaluation, Black-Scholes reference
+│   ├── metrics.py           # Phase 1 metrics (TV, KL, gradient error, failure modes)
 │   └── samplers/
+│       ├── base.py          # Sampler interface
+│       ├── exact.py         # exact sampler (enumeration)
+│       ├── prior.py         # random jumps (jump prior)
 │       ├── mcmc.py          # Metropolis-Hastings
 │       ├── importance.py    # importance sampling
 │       ├── wrap.py          # projected WRAP (first-order baseline)
-│       └── gflownet.py      # GFlowNet sampler
+│       ├── gflownet.py      # GFlowNet sampler
+│       └── phase2.py        # GFlowNet, MCMC and WRAP samplers for robust training
 ├── tests/                   # unit tests (python -m pytest tests/)
 ├── third_party/             # license of the WRAP code we adapt
 ├── requirements.txt
@@ -153,12 +182,12 @@ robust-deep-hedging/
 | Shared interface for samplers and training (`adversary.py`) | done |
 | Hedger and Black–Scholes reference (`hedger.py`) | done (price input S_t / S0) |
 | Exact enumeration for small budgets (`enumerate_paths.py`) | done |
-| GFlowNet (`samplers/gflownet.py`) | done, validated against exact enumeration |
-| MCMC, importance sampling, projected WRAP | to do |
-| Phase 1 (auditor) | to do |
-| Phase 2, robust training (`train.py`, `samplers/base.py`, `exact.py`, `prior.py`) | done with ERM, `erm_ft`, random jumps, `dro_fixed` and `dro_exact` (`D = 2`), all through `Target`; GFlowNet, MCMC and WRAP plug in through the `Sampler` interface |
+| GFlowNet (`samplers/gflownet.py`) | done, validated against exact enumeration; exploration (replay buffer, annealing) in progress |
+| MCMC, importance sampling, projected WRAP | done |
+| Phase 1 (`experiments/phase1_benchmark.py`, `metrics.py`) | done for `D = 2`, temperatures 2 and 5; larger `D` and amortized generalization in progress |
+| Phase 2, robust training (`train.py`, `samplers/`) | done, 5 seeds, `experiments/make_phase2_fig.py`: ERM, `erm_ft`, random jumps, `dro_fixed`, `dro_exact`, `dro_gfn`, `dro_mcmc`, `dro_wrap` (`D = 2`), all through `Target` |
 | Evaluation (`evaluate.py`, `run.py`) | done: clean and attacked metrics, Black–Scholes reference |
-| Report | to do |
+| Report | in progress |
 
 ## Acknowledgements
 
