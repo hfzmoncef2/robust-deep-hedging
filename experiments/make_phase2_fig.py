@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 METHODS = [("dro_exact", "DRO exact"), ("dro_mcmc", "DRO MCMC"), ("dro_gfn", "DRO GFlowNet"),
+           ("dro_gfn_replay4_anneal20_xend0", "DRO GFlowNet (replay + annealing)"),
            ("prior", "Prior (no adversary)"), ("dro_wrap", "DRO WRAP"),
            ("erm_ft", "ERM fine-tuned"), ("black_scholes", "Black-Scholes")]
 PANELS = [("shortfall_cvar95", "Shortfall CVaR$_{95}$ (clean)"),
@@ -29,17 +30,18 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--csv", default="results/phase2/summary_all.csv")
     p.add_argument("--split", default="test_far")
-    p.add_argument("--out", default="results/phase2/phase2_robustness")
+    p.add_argument("--out", default="figures/phase2_robustness")
     a = p.parse_args()
     df = pd.read_csv(a.csv)
+    methods = [(m, n) for m, n in METHODS if m in set(df.method)]  # skip methods not run yet
 
-    fig, axes = plt.subplots(1, len(PANELS), figsize=(11, 3.3), sharey=True)
-    y = np.arange(len(METHODS))[::-1]
+    fig, axes = plt.subplots(1, len(PANELS), figsize=(11, 0.45 * len(methods) + 0.8), sharey=True)
+    y = np.arange(len(methods))[::-1]
     for ax, (metric, title) in zip(axes, PANELS):
-        stats = [paired_change(df, m, metric, a.split) for m, _ in METHODS]
+        stats = [paired_change(df, m, metric, a.split) for m, _ in methods]
         means = [s[0] for s in stats]
         ses = [s[1] for s in stats]
-        colors = [ROBUST if m.startswith("dro_") else CONTROL for m, _ in METHODS]
+        colors = [ROBUST if m.startswith("dro_") else CONTROL for m, _ in methods]
         ax.barh(y, means, xerr=ses, color=colors, height=0.6,
                 error_kw=dict(ecolor="#333", lw=1, capsize=2))
         ax.axvline(0, color="#333", lw=0.8)
@@ -59,7 +61,7 @@ def main():
             ax.spines[s].set_visible(False)
         ax.tick_params(labelsize=8)
     axes[0].set_yticks(y)
-    axes[0].set_yticklabels([n for _, n in METHODS])
+    axes[0].set_yticklabels([n for _, n in methods])
     n = stats[0][2]
     fig.suptitle(f"Phase 2 — {a.split}, mean ± s.e. over {n} seeds (paired with ERM)", fontsize=10)
     fig.tight_layout()
