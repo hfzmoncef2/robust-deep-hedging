@@ -123,6 +123,13 @@ python -m experiments.phase1_benchmark --train data/phase1/train.npy --val data/
 python experiments/make_phase1_fig.py results/phase1/summary.csv results/phase1_temp5/summary.csv
 ```
 
+The amortized GFlowNet with exploration aids (replay buffer of the best paths per window, annealing from a hotter target, MCMC filling of the buffer) is compared with the exact target on 30 training and 30 new windows; besides the total variation it measures the robust-gradient error, the mass on paths with jumps and the expected loss (one JSON line per budget in `results/gfn_exploration/`):
+
+```bash
+python -m experiments.gfn_exploration --temp 2 --config base    # also replay, anneal, both, both_r75, mcmc, mcmc_light
+python -m experiments.gfn_exploration --temp 5 --config both --budgets 4096
+```
+
 Run Phase 2 end to end: for each seed, simulate the data if missing, train ERM, the controls `erm_ft` and `prior`, and the DRO methods at each temperature `lam * eps`, select each DRO temperature on the clean validation CVaR 95% of `-PL`, and evaluate every model and Black–Scholes on `val`, `test_near` and `test_far`, clean and attacked (exact target at `lam * eps = 0.5, 2, 5`, and worst allowed path). Writes one JSON per model and `results/phase2/summary.csv`:
 
 ```bash
@@ -130,6 +137,8 @@ python run.py                                                        # wrap_only
 python run.py --seeds 42 43 44 45 46 --temps 5 --methods dro_exact dro_gfn dro_mcmc dro_wrap
 python run.py --seeds 42 --temps 5                                   # quick run
 python run.py --loss one_sided                                       # variant, with the erm_ft control
+python run.py --temps 5 --methods dro_gfn --gfn-replay-k 4 --gfn-anneal-from 20 --gfn-explore 0.3 --gfn-explore-end 0
+                                                                     # GFlowNet with exploration aids (dro_gfn_replay4_anneal20_explore0.3to0)
 ```
 
 Then draw the Phase 2 figure (% change against ERM, mean ± s.e. over seeds, paired by seed):
@@ -182,7 +191,7 @@ robust-deep-hedging/
 | Shared interface for samplers and training (`adversary.py`) | done |
 | Hedger and Black–Scholes reference (`hedger.py`) | done (price input S_t / S0) |
 | Exact enumeration for small budgets (`enumerate_paths.py`) | done |
-| GFlowNet (`samplers/gflownet.py`) | done, validated against exact enumeration; exploration (replay buffer, annealing) in progress |
+| GFlowNet (`samplers/gflownet.py`) | done, validated against exact enumeration; exploration aids (replay buffer, annealing, MCMC filling) done and tested, off by default (`experiments/gfn_exploration.py`) |
 | MCMC, importance sampling, projected WRAP | done |
 | Phase 1 (`experiments/phase1_benchmark.py`, `metrics.py`) | done for `D = 2`, temperatures 2 and 5; larger `D` and amortized generalization in progress |
 | Phase 2, robust training (`train.py`, `samplers/`) | done, 5 seeds, `experiments/make_phase2_fig.py`: ERM, `erm_ft`, random jumps, `dro_fixed`, `dro_exact`, `dro_gfn`, `dro_mcmc`, `dro_wrap` (`D = 2`), all through `Target` |

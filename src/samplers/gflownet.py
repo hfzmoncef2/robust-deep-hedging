@@ -123,12 +123,176 @@ def tb_loss(log_z, log_pf, log_r):
     return ((log_z + log_pf - log_r) ** 2).mean()
 
 
+def tempered(log_r, actions, epsilon, beta):
+    """log R of the same target at the temperature lam*eps / beta (beta <= 1 is hotter).
+
+    With lam = temp / eps, log R = f / (f_scale * temp) - n(a) / eps: the temperature
+    only scales the loss term, the jump penalty n / eps stays. So the hotter target
+    is beta * (log R + n / eps) - n / eps. beta = 1 gives log R back.
+    """
+    if beta == 1:
+        return log_r
+    n = (actions != 0).sum(dim=1).to(log_r.dtype)
+    return beta * (log_r + n / epsilon) - n / epsilon
+
+
+def anneal_beta(u, temp_start, temp_end):
+    """beta at progress u in [0, 1]: temperature geometric from temp_start to temp_end."""
+    u = min(max(float(u), 0.0), 1.0)
+    return (temp_end / temp_start) ** (1.0 - u)
+
+
+class ReplayBuffer:
+    """The k best distinct paths found so far for each training window, ranked by log R.
+
+    The adversary's target can put most of its mass on one path out of thousands
+    (two crashes just before maturity). On-policy exploration rarely finds it, and
+    when it does, a single gradient step forgets it. Replaying the best paths found
+    keeps them in the trajectory-balance loss. TB is valid off-policy: its minimum
+    (log Z + log P_F(a) = log R(a) for every a) does not depend on which paths are
+    used to train, as long as the on-policy samples keep covering every path.
+    The stored log R are those of the true target (beta = 1).
+    """
+
+    def __init__(self, n_windows, T, k=4, device=None):
+        if not isinstance(k, int) or k < 1:
+            raise ValueError('k must be a positive integer')
+        self.k = k
+        self.actions = torch.zeros(n_windows, k, T, dtype=torch.long, device=device)
+        self.log_r = torch.full((n_windows, k), float('-inf'), dtype=torch.float64, device=device)
+
+    def add(self, idx, actions, log_r):
+        """Insert each (window idx, path, log R) if it is new and beats the window's worst entry."""
+        for i, a, v in zip(idx.tolist(), actions, log_r.double().tolist()):
+            if v == float('-inf'):
+                continue
+            same = (self.actions[i] == a).all(dim=1) & torch.isfinite(self.log_r[i])
+            if same.any():
+                self.log_r[i, same] = v  # rescored path: keep the latest log R
+                continue
+            worst = int(self.log_r[i].argmin())
+            if v > self.log_r[i, worst]:
+                self.actions[i, worst] = a
+                self.log_r[i, worst] = v
+
+    def sample(self, n):
+        """n uniform draws among the stored (window, path) pairs. Returns idx, actions, log R."""
+        filled = torch.isfinite(self.log_r).nonzero()
+        if len(filled) == 0:
+            return None
+        pick = filled[torch.randint(len(filled), (n,), device=filled.device)]
+        w, j = pick[:, 0], pick[:, 1]
+        return w, self.actions[w, j], self.log_r[w, j]
+
+
+def mh_refine(r_hat, actions, log_r, log_reward_fn, shocks, D, n_steps, swap_prob=0.2):
+    """n_steps Metropolis-Hastings steps on P* from the given paths, all rows in parallel.
+
+    Same symmetric proposal as the MCMC baseline (change one day, or swap two days),
+    so a move is accepted with probability min(1, R(a') / R(a)); paths the GFlowNet
+    forbids (more than D jumps, a shocked day below MIN_RETURN) get log R = -inf
+    and are always rejected. Starting from the GFlowNet's own samples,
+    the chains climb towards the high-reward paths the policy has not found yet.
+    Returns the best path visited by each chain, its log R, and the number of
+    log_reward evaluations (one per row and step).
+    """
+    from src.samplers.phase2 import MCMCSampler  # lazy: phase2 imports this module
+
+    proposal = MCMCSampler(n_steps, swap_prob)
+    a, lr = actions.clone(), log_r.clone()
+    best_a, best_lr = a.clone(), lr.clone()
+    for _ in range(n_steps):
+        candidate = proposal.propose(a, len(shocks))
+        perturbed = r_hat + shocks.to(r_hat.dtype)[candidate]
+        ok = ((candidate == 0) | ((perturbed >= MIN_RETURN) & (perturbed > -1))).all(dim=1)
+        ok &= (candidate != 0).sum(dim=1) <= D
+        with torch.no_grad():
+            lr_c = torch.as_tensor(log_reward_fn(r_hat, candidate), device=lr.device).to(lr.dtype)
+        lr_c = lr_c.masked_fill(~ok, float('-inf'))
+        accept = torch.log(torch.rand(len(a), dtype=lr.dtype, device=lr.device)) < lr_c - lr
+        a = torch.where(accept[:, None], candidate, a)
+        lr = torch.where(accept, lr_c, lr)
+        better = lr > best_lr
+        best_a[better], best_lr[better] = a[better], lr[better]
+    return best_a, best_lr, len(a) * n_steps
+
+
+def tb_step(model, optimizer, r_hats, log_reward_fn, batch_size, explore=0.1,
+            buffer=None, replay_frac=0.0, beta=1.0, epsilon=None, rescore=False,
+            mcmc_rows=0, mcmc_steps=0):
+    """One trajectory-balance step. Returns (loss, number of log_reward evaluations).
+
+    On-policy part: batch_size * (1 - replay_frac) windows drawn at random, one path
+    each from the policy mixed with `explore` uniform actions. Replay part: paths from
+    `buffer`, whose stored log R are reused (frozen hedger) or recomputed (rescore=True,
+    when the hedger changes). With beta < 1 the loss uses the hotter target tempered().
+    MCMC filling (needs buffer): mcmc_rows of the on-policy paths start mcmc_steps
+    Metropolis-Hastings steps on P* (mh_refine), and the best path of each chain goes
+    into the buffer. Its log R evaluations are counted (mcmc_rows * mcmc_steps).
+    """
+    if beta != 1 and epsilon is None:
+        raise ValueError('annealing (beta != 1) needs epsilon')
+    device = r_hats.device
+    n_rep = int(round(batch_size * replay_frac)) if buffer is not None else 0
+    n_on = batch_size - n_rep
+    idx = torch.randint(len(r_hats), (n_on,), device=device)
+    actions, log_pf = rollout(model, r_hats[idx], explore=explore)
+    with torch.no_grad():
+        log_r = torch.as_tensor(log_reward_fn(r_hats[idx], actions), device=device)
+    if log_r.shape != (n_on,) or not torch.isfinite(log_r).all():
+        raise ValueError('log_reward_fn must return one finite log reward per path')
+    n_eval = n_on
+    if buffer is not None:
+        buffer.add(idx, actions, log_r)
+        if mcmc_rows > 0 and mcmc_steps > 0:
+            m = min(mcmc_rows, n_on)
+            best_a, best_lr, n_mh = mh_refine(r_hats[idx[:m]], actions[:m], log_r[:m], log_reward_fn,
+                                              model.shocks, model.D, mcmc_steps)
+            buffer.add(idx[:m], best_a, best_lr)
+            n_eval += n_mh
+        replay = buffer.sample(n_rep) if n_rep > 0 else None
+        if replay is not None:
+            idx_rep, act_rep, log_r_rep = replay
+            if rescore:
+                with torch.no_grad():
+                    log_r_rep = torch.as_tensor(log_reward_fn(r_hats[idx_rep], act_rep), device=device)
+                n_eval += n_rep
+                buffer.add(idx_rep, act_rep, log_r_rep)
+            _, log_pf_rep = rollout(model, r_hats[idx_rep], actions=act_rep)
+            idx = torch.cat([idx, idx_rep])
+            actions = torch.cat([actions, act_rep])
+            log_r = torch.cat([log_r, log_r_rep.to(log_r.dtype)])
+            log_pf = torch.cat([log_pf, log_pf_rep])
+    log_r = tempered(log_r, actions, epsilon, beta)
+    loss = tb_loss(model.log_z(r_hats[idx]), log_pf, log_r)
+    if not torch.isfinite(loss):
+        raise FloatingPointError('Non-finite trajectory balance loss')
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+    return loss.item(), n_eval
+
+
 def train(model, r_hats, log_reward_fn, steps=2000, batch_size=64,
-          lr=1e-3, lr_log_z=1e-2, explore=0.1):
+          lr=1e-3, lr_log_z=1e-2, explore=0.1, *, replay_k=0, replay_frac=0.5,
+          anneal_from=None, temp=None, epsilon=None, anneal_frac=0.5, explore_end=None,
+          mcmc_rows=0, mcmc_steps=0):
     """Train with one sampled path per window occurrence and return loss history.
 
     log_reward_fn must return one finite log reward per sampled path.
-    Number of evaluated paths: steps * batch_size (if one evaluation per reward).
+    Number of evaluated paths: steps * batch_size without replay; with replay
+    (replay_k > 0) only the on-policy part is evaluated, steps * (batch_size - replayed).
+
+    Exploration aids, off by default:
+      replay_k     keep the replay_k best paths of each window and replay them
+                   (fraction replay_frac of each batch), see ReplayBuffer
+      anneal_from  start from the hotter target at temperature anneal_from and cool
+                   geometrically to temp (= lam * eps) over the first anneal_frac of
+                   the steps; needs temp and epsilon
+      explore_end  explore decreases linearly from explore to explore_end over the
+                   same steps (default: constant explore)
+      mcmc_rows, mcmc_steps  fill the buffer with Metropolis-Hastings chains started
+                   from mcmc_rows of the sampled paths (see tb_step); needs replay_k
     """
     for name, value in [('steps', steps), ('batch_size', batch_size)]:
         if not isinstance(value, int) or value <= 0:
@@ -136,28 +300,30 @@ def train(model, r_hats, log_reward_fn, steps=2000, batch_size=64,
     for name, value in [('lr', lr), ('lr_log_z', lr_log_z)]:
         if not isfinite(float(value)) or value <= 0:
             raise ValueError(f'{name} must be finite and positive')
-    if not isfinite(float(explore)) or not 0 <= explore <= 1:
-        raise ValueError('explore must be in [0, 1]')
+    for name, value in [('explore', explore), ('explore_end', explore_end), ('replay_frac', replay_frac)]:
+        if value is not None and (not isfinite(float(value)) or not 0 <= value <= 1):
+            raise ValueError(f'{name} must be in [0, 1]')
+    if not isinstance(replay_k, int) or replay_k < 0:
+        raise ValueError('replay_k must be a non-negative integer')
+    if mcmc_rows and mcmc_steps and not replay_k:
+        raise ValueError('MCMC filling needs a replay buffer (replay_k > 0)')
+    if anneal_from is not None and (temp is None or epsilon is None or anneal_from < temp):
+        raise ValueError('annealing needs temp, epsilon and anneal_from >= temp')
     r_hats = model._returns(r_hats)
     model.train()
     optimizer = torch.optim.Adam([
         {'params': model.policy.parameters(), 'lr': lr},
         {'params': model.log_z_net.parameters(), 'lr': lr_log_z},
     ])
+    buffer = ReplayBuffer(len(r_hats), model.T, replay_k, r_hats.device) if replay_k else None
+    explore_end = explore if explore_end is None else explore_end
+    n_anneal = max(1, int(anneal_frac * steps))
     losses = []
-    for _ in range(steps):
-        idx = torch.randint(len(r_hats), (batch_size,), device=r_hats.device)
-        r_hat = r_hats[idx]
-        actions, log_pf = rollout(model, r_hat, explore=explore)
-        with torch.no_grad():
-            log_r = torch.as_tensor(log_reward_fn(r_hat, actions), device=r_hat.device)
-        if log_r.shape != (batch_size,) or not torch.isfinite(log_r).all():
-            raise ValueError('log_reward_fn must return one finite log reward per path')
-        loss = tb_loss(model.log_z(r_hat), log_pf, log_r)
-        if not torch.isfinite(loss):
-            raise FloatingPointError('Non-finite trajectory balance loss')
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
-        losses.append(loss.item())
+    for step in range(steps):
+        u = step / n_anneal
+        beta = anneal_beta(u, anneal_from, temp) if anneal_from is not None else 1.0
+        eps_t = explore + (explore_end - explore) * min(u, 1.0)
+        loss, _ = tb_step(model, optimizer, r_hats, log_reward_fn, batch_size, eps_t,
+                          buffer, replay_frac, beta, epsilon, mcmc_rows=mcmc_rows, mcmc_steps=mcmc_steps)
+        losses.append(loss)
     return losses

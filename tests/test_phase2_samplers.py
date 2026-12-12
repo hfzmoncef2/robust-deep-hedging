@@ -115,6 +115,47 @@ def test_gflownet_sampler_learns_the_target_and_updates():
     assert sampler.n_loss_evaluations == n + 2 * sampler.batch_size
 
 
+def test_gflownet_sampler_with_exploration_aids_learns_the_target():
+    """Replay buffer, annealing and decaying exploration keep the exact target (TB is valid off-policy).
+
+    update() scores the replayed paths again against the current hedger, so one step
+    still costs batch_size hedger evaluations.
+    """
+    torch.manual_seed(3)
+    T, D = 5, 1
+    h = hedger()
+    windows = window(T, 10)[None]
+    target = Target(SHOCKS, D, EPS, 0.05 / EPS, h.loss, f_scale=1e-3)
+    sampler = GFlowNetSampler(windows, hidden=64, r_scale=0.01, pretrain_steps=1500, steps_per_update=2,
+                              replay_k=4, anneal_from=0.5, explore_end=0.05)
+    sampler.sample(windows.repeat_interleave(8, 0), target)
+    assert torch.isfinite(sampler.buffer.log_r).any()
+    paths, p = exact_law(target, windows[0], D)
+    with torch.no_grad():
+        _, lq = rollout(sampler.model, windows[0].expand(len(paths), -1), actions=paths)
+    assert total_variation_distance(p, torch.softmax(lq, 0)) < 0.05
+    n = sampler.n_loss_evaluations
+    sampler.update(target)
+    assert sampler.n_loss_evaluations == n + 2 * sampler.batch_size
+
+
+def test_gflownet_sampler_refuses_to_anneal_from_a_colder_target():
+    windows = window(5, 10)[None]
+    target = Target(SHOCKS, 1, EPS, 2.0 / EPS, hedger().loss, f_scale=1e-3)
+    with pytest.raises(ValueError):
+        GFlowNetSampler(windows, hidden=8, pretrain_steps=2, anneal_from=1.0).sample(windows, target)
+
+
+def test_gfn_options_change_only_the_dro_gfn_names():
+    cfg = TrainConfig(method="dro_gfn", temp=5.0)
+    assert cfg.tag() == "wrap_only_seed42_dro_gfn_D2_temp5"  # default: Moncef's runs keep their names
+    aided = TrainConfig(method="dro_gfn", temp=5.0, gfn_replay_k=4, gfn_anneal_from=20.0,
+                        gfn_explore=0.3, gfn_explore_end=0.0)
+    assert aided.tag() == "wrap_only_seed42_dro_gfn_replay4_anneal20_explore0.3to0_D2_temp5"
+    other = TrainConfig(method="dro_exact", temp=5.0, gfn_replay_k=4, gfn_anneal_from=20.0)
+    assert other.tag() == "wrap_only_seed42_dro_exact_D2_temp5"
+
+
 # ---------- integration with train_robust ----------
 
 def tiny_data(T=5):
@@ -123,15 +164,17 @@ def tiny_data(T=5):
     return {"train": make(96), "val": make(48)}
 
 
-@pytest.mark.parametrize("method", ["dro_gfn", "dro_mcmc", "dro_wrap"])
+@pytest.mark.parametrize("method", ["dro_gfn", "dro_gfn_aids", "dro_mcmc", "dro_wrap"])
 def test_train_robust_runs_with_each_sampler(method):
     data = tiny_data()
-    cfg = TrainConfig(method=method, epochs=5, batch_size=32, lr=1e-2, robust_epochs=1,
+    cfg = TrainConfig(method=method.removesuffix("_aids"), epochs=5, batch_size=32, lr=1e-2, robust_epochs=1,
                       robust_batch_size=16, n_samples=2, windows_per_epoch=48)
     h, info = train_erm(cfg, data, out_dir=None)
     target = Target(SHOCKS.float(), 1, EPS, 2.0 / EPS, make_loss_fn(h), info["f_scale"])
     samplers = {
         "dro_gfn": GFlowNetSampler(data["train"], hidden=32, pretrain_steps=20),
+        "dro_gfn_aids": GFlowNetSampler(data["train"], hidden=32, pretrain_steps=20, replay_k=2,
+                                        anneal_from=8.0, explore_end=0.0),
         "dro_mcmc": MCMCSampler(n_steps=5),
         "dro_wrap": WRAPSampler(),
     }

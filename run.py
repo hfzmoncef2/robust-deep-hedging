@@ -14,6 +14,8 @@ Usage:
     python run.py --seeds 42 --temps 2                  # quick run
     python run.py --seeds 42 --temps 2 --methods dro_gfn dro_exact   # only some DRO methods
     python run.py --loss one_sided --seeds 42 43 44 --temps 2   # variant at the chosen temperature
+    python run.py --temps 5 --methods dro_gfn --gfn-replay-k 4 --gfn-anneal-from 20 --gfn-explore 0.3 --gfn-explore-end 0
+                                                        # GFlowNet with replay buffer and annealing
 """
 
 import argparse
@@ -36,6 +38,8 @@ from src.train import (
     OUT_DIR,
     TEMP_METHODS,
     TrainConfig,
+    add_gfn_arguments,
+    gfn_options,
     load_data,
     make_loss_fn,
     make_target,
@@ -71,9 +75,13 @@ def ensure_data(scenario, seed):
         subprocess.run(cmd, check=True)
 
 
-def run_seed(scenario, seed, temps, loss="squared", methods=TEMP_METHODS):
-    """Train and evaluate every method for one seed. Returns the paths of the evaluation files."""
-    base = TrainConfig(scenario=scenario, seed=seed, loss=loss)
+def run_seed(scenario, seed, temps, loss="squared", methods=TEMP_METHODS, gfn=None):
+    """Train and evaluate every method for one seed. Returns the paths of the evaluation files.
+
+    gfn: TrainConfig fields of the dro_gfn exploration aids (gfn_options); dro_gfn with
+    aids is reported under its suffixed name, e.g. dro_gfn_replay4_anneal20_explore0.3to0.
+    """
+    base = TrainConfig(scenario=scenario, seed=seed, loss=loss, **(gfn or {}))
     ensure_data(scenario, seed)
     data = load_data(base)
     cal = load_calibration()
@@ -92,7 +100,8 @@ def run_seed(scenario, seed, temps, loss="squared", methods=TEMP_METHODS):
     }
     for method in methods:
         for temp in temps:
-            models[(method, temp)] = run(replace(base, method=method, temp=temp))[0]
+            cfg = replace(base, method=method, temp=temp)
+            models[(method + cfg.gfn_suffix(), temp)] = run(cfg)[0]
 
     files = []
     for (method, temp), model in models.items():
@@ -153,12 +162,13 @@ def main():
     parser.add_argument("--temps", type=float, nargs="+", default=list(TEMPS))
     parser.add_argument("--loss", default="squared", choices=list(LOSSES))
     parser.add_argument("--methods", nargs="+", default=list(TEMP_METHODS), choices=list(TEMP_METHODS))
+    add_gfn_arguments(parser)
     args = parser.parse_args()
 
     files = []
     for seed in args.seeds:
         start = time.time()
-        files += run_seed(args.scenario, seed, args.temps, args.loss, args.methods)
+        files += run_seed(args.scenario, seed, args.temps, args.loss, args.methods, gfn_options(args))
         print(f"seed {seed}: {(time.time() - start) / 60:.1f} min")
     best = summarize(files)
     print(f"Temperatures chosen on validation (CVaR 95% of -PL): {best}")

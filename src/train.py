@@ -30,6 +30,7 @@ import json
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import torch
@@ -98,6 +99,26 @@ class TrainConfig:
     gfn_pretrain_steps: int = 2000  # dro_gfn: trajectory-balance steps against the ERM hedger
     gfn_steps_per_update: int = 1  # dro_gfn: steps after each hedger update
     gfn_hidden: int = 128
+    # dro_gfn exploration aids (src.samplers.phase2.GFlowNetSampler), off by default
+    gfn_replay_k: int = 0  # best paths kept per training window and replayed (0 = no replay)
+    gfn_replay_frac: float = 0.5  # share of each trajectory-balance batch taken from the buffer
+    gfn_anneal_from: Optional[float] = None  # pretraining starts at this lam * eps, cools to temp
+    gfn_explore: float = 0.1  # share of uniform actions while sampling (GFlowNetSampler default)
+    gfn_explore_end: Optional[float] = None  # exploration decays from gfn_explore to this value
+
+    def gfn_suffix(self):
+        """Name suffix of dro_gfn with exploration aids, '' otherwise (keeps the old files apart)."""
+        if self.method != "dro_gfn":
+            return ""
+        out = f"_replay{self.gfn_replay_k}" if self.gfn_replay_k else ""
+        if self.gfn_replay_k and self.gfn_replay_frac != 0.5:
+            out += f"f{self.gfn_replay_frac:g}"
+        if self.gfn_anneal_from is not None:
+            out += f"_anneal{self.gfn_anneal_from:g}"
+        if self.gfn_explore != 0.1 or self.gfn_explore_end is not None:
+            end = self.gfn_explore if self.gfn_explore_end is None else self.gfn_explore_end
+            out += f"_explore{self.gfn_explore:g}to{end:g}"
+        return out
 
     def tag(self):
         base = f"{self.scenario}_seed{self.seed}"
@@ -106,7 +127,7 @@ class TrainConfig:
             return f"{base}_erm"
         if self.method in TEMP_METHODS:
             mode = "_expect" if self.exact_expectation else ""
-            return f"{base}_{self.method}{mode}_D{self.D}_temp{self.temp:g}{loss}"
+            return f"{base}_{self.method}{self.gfn_suffix()}{mode}_D{self.D}_temp{self.temp:g}{loss}"
         return f"{base}_{self.method}_D{self.D}{loss}"  # erm_ft and prior do not depend on lam
 
 
@@ -394,7 +415,10 @@ def make_sampler(cfg):
     if cfg.method == "dro_gfn":
         return GFlowNetSampler(load_data(cfg)["train"], hidden=cfg.gfn_hidden,
                                pretrain_steps=cfg.gfn_pretrain_steps,
-                               steps_per_update=cfg.gfn_steps_per_update)
+                               steps_per_update=cfg.gfn_steps_per_update,
+                               explore=cfg.gfn_explore,
+                               replay_k=cfg.gfn_replay_k, replay_frac=cfg.gfn_replay_frac,
+                               anneal_from=cfg.gfn_anneal_from, explore_end=cfg.gfn_explore_end)
     if cfg.method == "dro_mcmc":
         return MCMCSampler(cfg.mcmc_steps)
     if cfg.method == "dro_wrap":
@@ -427,6 +451,22 @@ def run(cfg, out_dir=OUT_DIR):
     return train_robust(cfg, make_sampler(cfg), target, hedger, out_dir=out_dir)
 
 
+def add_gfn_arguments(parser):
+    """Command-line options of the dro_gfn exploration aids (shared with run.py)."""
+    parser.add_argument("--gfn-replay-k", type=int, default=0, help="dro_gfn: replay buffer size per window")
+    parser.add_argument("--gfn-replay-frac", type=float, default=0.5, help="dro_gfn: replayed share of a batch")
+    parser.add_argument("--gfn-anneal-from", type=float, default=None, help="dro_gfn: start temperature")
+    parser.add_argument("--gfn-explore", type=float, default=0.1, help="dro_gfn: initial exploration")
+    parser.add_argument("--gfn-explore-end", type=float, default=None, help="dro_gfn: final exploration")
+
+
+def gfn_options(args):
+    """TrainConfig fields of the dro_gfn exploration aids, from add_gfn_arguments."""
+    return dict(gfn_replay_k=args.gfn_replay_k, gfn_replay_frac=args.gfn_replay_frac,
+                gfn_anneal_from=args.gfn_anneal_from, gfn_explore=args.gfn_explore,
+                gfn_explore_end=args.gfn_explore_end)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -438,6 +478,7 @@ def main():
     parser.add_argument("--loss", default="squared", choices=list(LOSSES))
     parser.add_argument("--D", type=int, default=2)
     parser.add_argument("--exact-expectation", action="store_true")
+    add_gfn_arguments(parser)
     args = parser.parse_args()
     cfg = TrainConfig(
         scenario=args.scenario,
@@ -447,6 +488,7 @@ def main():
         loss=args.loss,
         D=args.D,
         exact_expectation=args.exact_expectation,
+        **gfn_options(args),
     )
     _, info = run(cfg)
     print(json.dumps({k: v for k, v in info.items() if k != "history"}, indent=2))

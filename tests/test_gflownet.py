@@ -10,7 +10,16 @@ import itertools
 import numpy as np
 import torch
 
-from src.samplers.gflownet import GFlowNet, allowed_mask, rollout, train
+from src.samplers.gflownet import (
+    GFlowNet,
+    ReplayBuffer,
+    allowed_mask,
+    mh_refine,
+    rollout,
+    tb_step,
+    tempered,
+    train,
+)
 
 T = 5
 D = 1
@@ -216,6 +225,89 @@ def test_shared_tb_matches_exact_target_on_each_window():
     for i, w in enumerate(WINDOWS):
         tv, kl, b, log_z, n = compare_with_exact(model, w)
         print(f"{i:<8}{n:>6}{tv:9.4f}{kl:10.5f}{b:9.4f}{log_z:9.4f}")
+        assert tv < 0.02
+        assert abs(b - log_z) < 0.05
+
+
+# ---------- Step 5: exploration aids (replay buffer, annealing) ----------
+
+
+def test_tempered_matches_target_at_higher_temperature():
+    """Target at lam * eps = 0.5, tempered with beta = 0.5, equals the target at lam * eps = 1."""
+    paths = allowed_paths(R_HAT.numpy())
+    log_r = torch.as_tensor(log_reward(paths, R_HAT.numpy()), dtype=torch.float64)
+    n = (paths != 0).sum(axis=1)
+    lam_hot = 2 * LAM  # same eps, temperature lam * eps doubled
+    expected = (toy_loss(SHOCKS[paths], R_HAT.numpy()) - lam_hot * n) / (lam_hot * EPS)
+    got = tempered(log_r, torch.as_tensor(paths), EPS, 0.5)
+    np.testing.assert_allclose(got.numpy(), expected, rtol=0, atol=1e-10)
+    assert tempered(log_r, torch.as_tensor(paths), EPS, 1.0) is log_r
+
+
+def test_replay_buffer_keeps_best_distinct_paths():
+    buffer = ReplayBuffer(n_windows=2, T=T, k=2)
+    a = torch.as_tensor(PATHS[:4])
+    buffer.add(torch.tensor([0, 0, 0, 0]), a, torch.tensor([1.0, 3.0, 2.0, 0.5]))
+    assert sorted(buffer.log_r[0].tolist()) == [2.0, 3.0]  # the two best of window 0
+    assert torch.isinf(buffer.log_r[1]).all()  # window 1 untouched
+    buffer.add(torch.tensor([0]), a[1:2], torch.tensor([3.0]))  # duplicate: no second copy
+    assert sorted(buffer.log_r[0].tolist()) == [2.0, 3.0]
+    buffer.add(torch.tensor([0]), a[1:2], torch.tensor([-1.0]))  # rescored path: latest log R kept
+    assert sorted(buffer.log_r[0].tolist()) == [-1.0, 2.0]
+    idx, actions, log_r = buffer.sample(50)
+    assert (idx == 0).all()
+    for x, v in zip(actions, log_r.tolist()):
+        assert any(torch.equal(x, a[j]) for j in (1, 2)) and v in (-1.0, 2.0)
+
+
+def test_tb_step_counts_hedger_calls():
+    model = untrained_model()
+    opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+    buffer = ReplayBuffer(len(WINDOWS), T, k=2)
+    _, n = tb_step(model, opt, WINDOWS, toy_log_reward_fn, 8, buffer=buffer, replay_frac=0.5)
+    assert n == 4  # replayed paths reuse their stored log R
+    _, n = tb_step(model, opt, WINDOWS, toy_log_reward_fn, 8, buffer=buffer, replay_frac=0.5, rescore=True)
+    assert n == 8  # hedger changed: replayed paths are scored again
+
+
+def test_replay_and_annealing_keep_the_exact_target():
+    """TB stays exact off-policy: with replay and annealing the policy still matches P*."""
+    torch.manual_seed(0)
+    model = untrained_model()
+    train(model, WINDOWS, toy_log_reward_fn, steps=4000, explore=0.3, explore_end=0.05,
+          replay_k=4, anneal_from=5.0, temp=LAM * EPS, epsilon=EPS)
+    for w in WINDOWS:
+        tv, kl, b, log_z, n = compare_with_exact(model, w)
+        assert tv < 0.02
+        assert abs(b - log_z) < 0.05
+
+
+def test_mh_refine_climbs_to_the_best_path():
+    """Chains started from the empty path visit the path with the highest log R (P* = 0.41).
+
+    Measured: 55% of the chains after 30 steps, 92% after 100, 98.5% after 200.
+    """
+    torch.manual_seed(0)
+    r = R_HAT.repeat(32, 1)
+    start = torch.zeros(32, T, dtype=torch.long)
+    log_r0 = toy_log_reward_fn(r, start)
+    best_a, best_lr, n = mh_refine(r, start, log_r0, toy_log_reward_fn, torch.as_tensor(SHOCKS), D, 200)
+    assert n == 32 * 200
+    assert (best_lr >= log_r0).all()
+    torch.testing.assert_close(best_lr, toy_log_reward_fn(r, best_a))  # reported log R is the path's
+    paths = allowed_paths(R_HAT.numpy())
+    top = torch.as_tensor(paths[log_reward(paths, R_HAT.numpy()).argmax()])
+    assert (best_a == top).all(dim=1).float().mean() > 0.9
+
+
+def test_mcmc_filling_keeps_the_exact_target():
+    """With the buffer filled by MCMC chains, TB still converges to P* on every window."""
+    torch.manual_seed(0)
+    model = untrained_model()
+    train(model, WINDOWS, toy_log_reward_fn, steps=4000, explore=0.3, explore_end=0.05,
+          replay_k=4, anneal_from=5.0, temp=LAM * EPS, epsilon=EPS, mcmc_rows=8, mcmc_steps=4)
+    for w in WINDOWS:
+        tv, kl, b, log_z, n = compare_with_exact(model, w)
         assert tv < 0.02
         assert abs(b - log_z) < 0.05
 
