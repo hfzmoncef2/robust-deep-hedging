@@ -191,7 +191,7 @@ robust-deep-hedging/
 | Shared interface for samplers and training (`adversary.py`) | done |
 | Hedger and Black–Scholes reference (`hedger.py`) | done (price input S_t / S0) |
 | Exact enumeration for small budgets (`enumerate_paths.py`) | done |
-| GFlowNet (`samplers/gflownet.py`) | done, validated against exact enumeration; exploration aids (replay buffer, annealing, MCMC filling) done and tested, off by default (`experiments/gfn_exploration.py`) |
+| GFlowNet (`samplers/gflownet.py`) | done, validated against exact enumeration; exploration aids (replay buffer, annealing, MCMC filling) done and tested, off by default (`experiments/gfn_exploration.py`); in Phase 2 also MCMC filling of the buffer, training on the windows being attacked (`--gfn-focus`) and more steps per hedger update (`--gfn-steps-per-update`); a hedging-aware state for the policy (`--gfn-features local`: moneyness, time left, Black-Scholes delta, gamma and replication error of each jump) and importance weights $R(a)/q(a)$ on its samples (`--gfn-reweight`). `experiments/gfn_amortization.py` measures how well one GFlowNet learns $P^\star$ across windows (raw versus local state) on unseen windows |
 | MCMC, importance sampling, projected WRAP | done |
 | Phase 1 (`experiments/phase1_benchmark.py`, `metrics.py`) | done for `D = 2`, temperatures 2 and 5; larger `D` and amortized generalization in progress |
 | Phase 2, robust training (`train.py`, `samplers/`) | done, 5 seeds, `experiments/make_phase2_fig.py`: ERM, `erm_ft`, random jumps, `dro_fixed`, `dro_exact`, `dro_gfn`, `dro_mcmc`, `dro_wrap` (`D = 2`), all through `Target` |

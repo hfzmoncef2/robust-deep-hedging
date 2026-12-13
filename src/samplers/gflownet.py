@@ -1,5 +1,6 @@
 """Fixed-order GFlowNet sampler for adversarial shocks."""
 
+import math
 from math import isfinite
 
 import torch
@@ -19,11 +20,75 @@ def allowed_mask(r_hat_t, shocks, budget_left):
     return torch.cat([torch.ones_like(jump_ok[:, :1]), jump_ok], dim=1)
 
 
+FEATURES = ("raw", "local")
+
+
+def _norm_cdf(x):
+    return 0.5 * (1.0 + torch.erf(x / math.sqrt(2.0)))
+
+
+def _norm_pdf(x):
+    return torch.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
+
+
+def bs_call(log_m, v):
+    """Black-Scholes call price / K at log-moneyness log(S/K) and total volatility v (zero rate)."""
+    v = v.clamp_min(1e-6)
+    d1 = (log_m + 0.5 * v * v) / v
+    return torch.exp(log_m) * _norm_cdf(d1) - _norm_cdf(d1 - v)
+
+
+def local_features(r_t, log_m, t, T, budget_left, D, shocks, vol, r_scale, mask):
+    """Hedging-aware state of day t (all windows of the batch at once).
+
+    The danger of a jump on day t depends on where the price is and on how much time
+    is left, through the option's convexity: a delta-hedged call loses about
+    C(S') - C(S) - delta (S' - S) when the price jumps from S to S'. These quantities
+    are the same function of (moneyness, time left) for every window, so one network
+    can learn them once for all windows (amortization), instead of rebuilding the
+    price path from the raw returns.
+
+    Features: today's clean return, log-moneyness before today, time left, Black-Scholes
+    delta and dollar gamma, the Black-Scholes replication error of each jump of the
+    set (0 where the jump is not allowed), the budget left and the share of budget used.
+    """
+    left = T - t  # days to maturity, today included
+    v_now = vol * math.sqrt(left)
+    v_next = vol * math.sqrt(max(left - 1, 0))
+    v_now_t = torch.full_like(log_m, v_now)
+    d1 = (log_m + 0.5 * v_now ** 2) / v_now
+    delta = _norm_cdf(d1)
+    gamma = (_norm_pdf(d1) / v_now).clamp(max=10.0)  # S * Gamma, in units of 1 / (S/K)
+    m_clean = log_m + torch.log1p(r_t)
+    m_jump = log_m[:, None] + torch.log1p((r_t[:, None] + shocks[None, 1:]).clamp_min(-0.999))
+    v_next_t = torch.full_like(log_m, v_next)
+    c_clean = bs_call(m_clean, v_next_t)
+    c_jump = bs_call(m_jump, v_next_t[:, None])
+    error = (c_jump - c_clean[:, None]) - delta[:, None] * (torch.exp(m_jump) - torch.exp(m_clean)[:, None])
+    error = torch.where(mask[:, 1:], error / r_scale, torch.zeros_like(error))
+    used = (D - budget_left).to(log_m.dtype) / max(D, 1)
+    return torch.cat([
+        (r_t / r_scale)[:, None],
+        (log_m / (vol * math.sqrt(T)))[:, None],
+        torch.full_like(log_m, left / T)[:, None],
+        delta[:, None],
+        gamma[:, None] / 10.0,
+        error,
+        (budget_left.to(log_m.dtype) / max(D, 1))[:, None],
+        used[:, None],
+    ], dim=1)
+
+
 class GFlowNet(nn.Module):
     """Conditional forward policy and independent log-normalizer network."""
 
     def __init__(self, T, shocks, D, hidden=64, r_scale=0.01,
-                 *, dtype=None, device=None):
+                 *, dtype=None, device=None, features="raw", log_s0_over_k=0.0, vol=None):
+        """features="raw": the state is the window, the one-hot past actions, t/T and the budget.
+        features="local": the window plus local_features (moneyness, time left, Black-Scholes
+        delta, gamma and replication error of each jump). log_s0_over_k = log(S0/K); vol is
+        the daily volatility of the Black-Scholes features (default r_scale).
+        """
         super().__init__()
         if not isinstance(T, int) or T < 1:
             raise ValueError('T must be a positive integer')
@@ -43,10 +108,18 @@ class GFlowNet(nn.Module):
                 or not torch.isfinite(shocks).all() or shocks[0] != 0
                 or torch.unique(shocks).numel() != shocks.numel()):
             raise ValueError('shocks must be zero followed by distinct finite nonzero values')
+        if features not in FEATURES:
+            raise ValueError(f'features must be one of {FEATURES}')
         self.T, self.D, self.r_scale = T, D, float(r_scale)
+        self.features = features
+        self.log_s0_over_k = float(log_s0_over_k)
+        self.vol = float(r_scale if vol is None else vol)
         self.register_buffer('shocks', shocks.clone())
         n_actions = shocks.numel()
-        state_dim = T + T * n_actions + 2
+        if features == "raw":
+            state_dim = T + T * n_actions + 2
+        else:
+            state_dim = T + 5 + (n_actions - 1) + 2
         kw = dict(dtype=dtype, device=shocks.device)
         self.policy = nn.Sequential(
             nn.Linear(state_dim, hidden, **kw), nn.ReLU(),
@@ -95,14 +168,23 @@ def rollout(model, r_hat, actions=None, explore=0.0):
     out = torch.zeros(B, T, dtype=torch.long, device=device)
     log_pf = r_hat.new_zeros(B)
     rows = torch.arange(B, device=device)
+    local = getattr(model, 'features', 'raw') == 'local'
+    log_m = r_hat.new_full((B,), getattr(model, 'log_s0_over_k', 0.0))  # log(S_t / K) before day t
     for t in range(T):
-        state = torch.cat([
-            r_hat / model.r_scale,
-            chosen.flatten(1),
-            r_hat.new_full((B, 1), t / T),
-            budget_left[:, None].to(r_hat.dtype) / max(model.D, 1),
-        ], dim=1)
         mask = allowed_mask(r_hat[:, t], model.shocks, budget_left)
+        if local:
+            state = torch.cat([
+                r_hat / model.r_scale,
+                local_features(r_hat[:, t], log_m, t, T, budget_left, model.D, model.shocks,
+                               model.vol, model.r_scale, mask),
+            ], dim=1)
+        else:
+            state = torch.cat([
+                r_hat / model.r_scale,
+                chosen.flatten(1),
+                r_hat.new_full((B, 1), t / T),
+                budget_left[:, None].to(r_hat.dtype) / max(model.D, 1),
+            ], dim=1)
         logits = model.policy(state).masked_fill(~mask, float('-inf'))
         log_p = torch.log_softmax(logits, dim=1)
         if actions is None:
@@ -115,6 +197,8 @@ def rollout(model, r_hat, actions=None, explore=0.0):
         out[:, t] = a
         chosen[rows, t, a] = 1.0
         budget_left = budget_left - (a != 0).long()
+        if local:
+            log_m = log_m + torch.log1p(r_hat[:, t] + model.shocks[a])
     return out, log_pf
 
 
@@ -219,8 +303,11 @@ def mh_refine(r_hat, actions, log_r, log_reward_fn, shocks, D, n_steps, swap_pro
 
 def tb_step(model, optimizer, r_hats, log_reward_fn, batch_size, explore=0.1,
             buffer=None, replay_frac=0.0, beta=1.0, epsilon=None, rescore=False,
-            mcmc_rows=0, mcmc_steps=0):
+            mcmc_rows=0, mcmc_steps=0, pool=None):
     """One trajectory-balance step. Returns (loss, number of log_reward evaluations).
+
+    pool: optional tensor of window indices; the on-policy windows are drawn from it
+    (default: from all of r_hats).
 
     On-policy part: batch_size * (1 - replay_frac) windows drawn at random, one path
     each from the policy mixed with `explore` uniform actions. Replay part: paths from
@@ -235,7 +322,10 @@ def tb_step(model, optimizer, r_hats, log_reward_fn, batch_size, explore=0.1,
     device = r_hats.device
     n_rep = int(round(batch_size * replay_frac)) if buffer is not None else 0
     n_on = batch_size - n_rep
-    idx = torch.randint(len(r_hats), (n_on,), device=device)
+    if pool is None:
+        idx = torch.randint(len(r_hats), (n_on,), device=device)
+    else:
+        idx = pool[torch.randint(len(pool), (n_on,), device=device)]
     actions, log_pf = rollout(model, r_hats[idx], explore=explore)
     with torch.no_grad():
         log_r = torch.as_tensor(log_reward_fn(r_hats[idx], actions), device=device)

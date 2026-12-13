@@ -22,7 +22,8 @@ def paired_change(df, method, metric, split):
     erm = df[(df.method == "erm") & (df.split == split)].set_index("seed")[metric]
     x = df[(df.method == method) & (df.split == split)].set_index("seed")[metric]
     rel = 100 * (x / erm.loc[x.index] - 1)
-    return rel.mean(), rel.std(ddof=1) / np.sqrt(len(rel)), len(rel)
+    se = rel.std(ddof=1) / np.sqrt(len(rel)) if len(rel) > 1 else 0.0  # one seed: no error bar
+    return rel.mean(), se, len(rel)
 
 
 def main():
@@ -47,14 +48,16 @@ def main():
         stats = [paired_change(df, m, metric, a.split) for m, _ in methods]
         means = [s[0] for s in stats]
         ses = [s[1] for s in stats]
+        counts = [s[2] for s in stats]
         colors = [ROBUST if m.startswith("dro_") else CONTROL for m, _ in methods]
         ax.barh(y, means, xerr=ses, color=colors, height=0.6,
                 error_kw=dict(ecolor="#333", lw=1, capsize=2))
         ax.axvline(0, color="#333", lw=0.8)
         span = max(abs(v) + e for v, e in zip(means, ses))
         pad = 0.03 * span
-        for yi, m, e in zip(y, means, ses):
-            ax.text(m + (e + pad if m >= 0 else -e - pad), yi, f"{m:+.1f}%", va="center",
+        for yi, m, e, k in zip(y, means, ses, counts):
+            label = f"{m:+.1f}%" + ("" if k == max(counts) else f" ({k} seed{'s' if k > 1 else ''})")
+            ax.text(m + (e + pad if m >= 0 else -e - pad), yi, label, va="center",
                     ha="left" if m >= 0 else "right", fontsize=8, color="#333")
         lo = min(min(means) - max(ses), 0) - 0.35 * span
         hi = max(max(means) + max(ses), 0) + 0.35 * span
@@ -68,7 +71,7 @@ def main():
         ax.tick_params(labelsize=8)
     axes[0].set_yticks(y)
     axes[0].set_yticklabels([n for _, n in methods])
-    n = stats[0][2]
+    n = max(s[2] for s in stats)
     fig.suptitle(f"Phase 2 — {a.split}, mean ± s.e. over {n} seeds (paired with ERM)", fontsize=10)
     fig.tight_layout()
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)

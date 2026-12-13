@@ -98,6 +98,32 @@ class WRAPSampler(Sampler):
         return Samples(actions[inverse])
 
 
+def _groups(r_hat):
+    """Index of the window of each row (rows that repeat the same window share it)."""
+    _, inverse = torch.unique(r_hat, dim=0, return_inverse=True)
+    return inverse
+
+
+def group_softmax(log_w, r_hat):
+    """Weights exp(log_w) normalized to sum to 1 within each window of r_hat."""
+    g = _groups(r_hat)
+    n_groups = int(g.max()) + 1
+    finite = torch.isfinite(log_w)
+    safe = torch.where(finite, log_w, torch.full_like(log_w, -torch.inf))
+    top = torch.full((n_groups,), -torch.inf, dtype=log_w.dtype).scatter_reduce(0, g, safe, "amax")
+    w = torch.where(finite, torch.exp(safe - top[g]), torch.zeros_like(log_w))
+    total = torch.zeros(n_groups, dtype=log_w.dtype).index_add(0, g, w)
+    return w / total[g]
+
+
+def effective_sample_size(weights, r_hat):
+    """Sum over windows of 1 / sum(w^2): equals the number of rows for uniform weights."""
+    g = _groups(r_hat)
+    n_groups = int(g.max()) + 1
+    sq = torch.zeros(n_groups, dtype=weights.dtype).index_add(0, g, weights * weights)
+    return (1.0 / sq).sum()
+
+
 class GFlowNetSampler(Sampler):
     """Amortized GFlowNet adversary, trained by trajectory balance on target.log_reward.
 
@@ -115,11 +141,30 @@ class GFlowNetSampler(Sampler):
                    to lam * eps over its first half; update() uses the true target.
       explore_end  exploration goes from explore to explore_end over the same half,
                    and stays at explore_end in update().
+      focus        the steps_per_update steps are done inside sample(), on the windows
+                   about to be attacked (the hedger's current batch), just before sampling
+                   them; update() then does nothing (same number of steps per hedger update).
+                   Windows outside the training split (e.g. validation) are not trained on.
+      mcmc_rows, mcmc_steps  fill the replay buffer with Metropolis-Hastings chains
+                   started from mcmc_rows on-policy paths per step (needs replay_k).
+
+    Off by default too:
+      features     "local": the policy also sees the hedging state of each day (moneyness,
+                   time left, Black-Scholes delta, gamma and replication error of each jump,
+                   see src.samplers.gflownet.local_features); log_s0_over_k = log(S0/K).
+      reweight     self-normalized importance weights w ~ R(a) / q(a) within each window,
+                   q being the policy's exact probability: the samples are corrected
+                   towards P*. Costs one hedger evaluation per sampled path; the effective
+                   sample size of the weights is recorded in ess (fraction of the rows).
     """
 
     def __init__(self, windows, hidden=128, r_scale=0.0105, lr=1e-3, lr_log_z=1e-2, explore=0.1,
                  batch_size=64, pretrain_steps=2000, steps_per_update=1,
-                 replay_k=0, replay_frac=0.5, anneal_from=None, explore_end=None):
+                 replay_k=0, replay_frac=0.5, anneal_from=None, explore_end=None,
+                 focus=False, mcmc_rows=0, mcmc_steps=0, features="raw", log_s0_over_k=0.0,
+                 reweight=False):
+        if mcmc_rows and mcmc_steps and not replay_k:
+            raise ValueError("MCMC filling (mcmc_rows, mcmc_steps) needs a replay buffer (replay_k > 0)")
         self.windows = torch.as_tensor(windows)
         self.hidden, self.r_scale = hidden, r_scale
         self.lr, self.lr_log_z, self.explore = lr, lr_log_z, explore
@@ -128,6 +173,10 @@ class GFlowNetSampler(Sampler):
         self.replay_k, self.replay_frac = replay_k, replay_frac
         self.anneal_from = anneal_from
         self.explore_end = explore if explore_end is None else explore_end
+        self.focus, self.mcmc_rows, self.mcmc_steps = focus, mcmc_rows, mcmc_steps
+        self.features, self.log_s0_over_k, self.reweight = features, log_s0_over_k, reweight
+        self.ess = []  # reweight: effective sample size / rows of each sample() call
+        self.pool = None  # focus: indices of the windows of the last sample() call
         self.buffer = None
         self.model = None
         self.n_loss_evaluations = 0
@@ -135,7 +184,8 @@ class GFlowNetSampler(Sampler):
 
     def _start(self, target):
         self.model = GFlowNet(self.windows.shape[1], target.shocks, target.D, hidden=self.hidden,
-                              r_scale=self.r_scale, dtype=self.windows.dtype)
+                              r_scale=self.r_scale, dtype=self.windows.dtype, features=self.features,
+                              log_s0_over_k=self.log_s0_over_k)
         self.optimizer = torch.optim.Adam([
             {"params": self.model.policy.parameters(), "lr": self.lr},
             {"params": self.model.log_z_net.parameters(), "lr": self.lr_log_z},
@@ -148,7 +198,18 @@ class GFlowNetSampler(Sampler):
             self.train_steps(target, self.pretrain_steps)
 
     def uses_aids(self):
-        return bool(self.replay_k) or self.anneal_from is not None or self.explore_end != self.explore
+        return (bool(self.replay_k) or self.anneal_from is not None or self.explore_end != self.explore
+                or self.focus or bool(self.mcmc_rows and self.mcmc_steps))
+
+    def window_indices(self, r_hat):
+        """Indices in self.windows of the distinct rows of r_hat (rows not found are skipped)."""
+        if not hasattr(self, "_row_index"):
+            w = self.windows.detach().cpu().numpy()
+            self._row_index = {w[i].tobytes(): i for i in range(len(w))}
+        rows = torch.unique(r_hat.detach().to(self.windows.dtype), dim=0).cpu().numpy()
+        idx = [self._row_index.get(r.tobytes()) for r in rows]
+        idx = [i for i in idx if i is not None]
+        return torch.tensor(idx, dtype=torch.long) if idx else None
 
     def explore_steps(self, target, steps, pretrain):
         """Trajectory-balance steps with the exploration aids (see the class docstring)."""
@@ -164,7 +225,9 @@ class GFlowNetSampler(Sampler):
                 explore = self.explore + (self.explore_end - self.explore) * u
                 loss, n_eval = tb_step(self.model, self.optimizer, self.windows, target.log_reward,
                                        self.batch_size, explore, self.buffer, self.replay_frac,
-                                       beta, target.epsilon, rescore=not pretrain)
+                                       beta, target.epsilon, rescore=not pretrain,
+                                       mcmc_rows=self.mcmc_rows, mcmc_steps=self.mcmc_steps,
+                                       pool=None if pretrain else self.pool)
                 self.tb_losses.append(loss)
                 self.n_loss_evaluations += n_eval
         self.model.eval()
@@ -191,13 +254,26 @@ class GFlowNetSampler(Sampler):
     def sample(self, r_hat, target):
         if self.model is None:
             self._start(target)
+        if self.focus:
+            self.pool = self.window_indices(r_hat)
+            if self.pool is not None:
+                self.explore_steps(target, self.steps_per_update, pretrain=False)
         with torch.no_grad():
             actions, log_pf = rollout(self.model, r_hat)
-        return Samples(actions, log_pf)
+        if not self.reweight:
+            return Samples(actions, log_pf)
+        with torch.no_grad():
+            log_r = target.log_reward(r_hat, actions).to(log_pf.dtype)
+        self.n_loss_evaluations += len(actions)
+        weights = group_softmax(log_r - log_pf, r_hat)
+        self.ess.append(float(effective_sample_size(weights, r_hat) / len(actions)))
+        return Samples(actions, log_pf, weights)
 
     def update(self, target):
         if self.model is None:
             self._start(target)
+        elif self.focus:
+            return  # trained in sample(), on the windows being attacked
         elif self.uses_aids():
             self.explore_steps(target, self.steps_per_update, pretrain=False)
         else:

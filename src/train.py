@@ -26,6 +26,7 @@ Usage:
 """
 
 import argparse
+import math
 import json
 import time
 from dataclasses import asdict, dataclass, replace
@@ -105,6 +106,11 @@ class TrainConfig:
     gfn_anneal_from: Optional[float] = None  # pretraining starts at this lam * eps, cools to temp
     gfn_explore: float = 0.1  # share of uniform actions while sampling (GFlowNetSampler default)
     gfn_explore_end: Optional[float] = None  # exploration decays from gfn_explore to this value
+    gfn_focus: bool = False  # update() trains on the hedger's current batch of windows
+    gfn_mcmc_rows: int = 0  # MCMC chains per step that fill the replay buffer (needs gfn_replay_k)
+    gfn_mcmc_steps: int = 0  # Metropolis-Hastings steps per chain
+    gfn_features: str = "raw"  # "local": hedging-aware state (moneyness, time left, BS greeks)
+    gfn_reweight: bool = False  # importance weights R(a)/q(a) on the GFlowNet samples
 
     def gfn_suffix(self):
         """Name suffix of dro_gfn with exploration aids, '' otherwise (keeps the old files apart)."""
@@ -118,6 +124,18 @@ class TrainConfig:
         if self.gfn_explore != 0.1 or self.gfn_explore_end is not None:
             end = self.gfn_explore if self.gfn_explore_end is None else self.gfn_explore_end
             out += f"_explore{self.gfn_explore:g}to{end:g}"
+        if self.gfn_pretrain_steps != 2000:
+            out += f"_pre{self.gfn_pretrain_steps}"
+        if self.gfn_steps_per_update != 1:
+            out += f"_spu{self.gfn_steps_per_update}"
+        if self.gfn_focus:
+            out += "_focus"
+        if self.gfn_mcmc_rows and self.gfn_mcmc_steps:
+            out += f"_mcmc{self.gfn_mcmc_rows}x{self.gfn_mcmc_steps}"
+        if self.gfn_features != "raw":
+            out += f"_{self.gfn_features}"
+        if self.gfn_reweight:
+            out += "_is"
         return out
 
     def tag(self):
@@ -399,6 +417,7 @@ def train_robust(cfg, sampler, target, hedger, data=None, out_dir=OUT_DIR):
         "epochs_run": len(history),
         "draw_seconds": draw_seconds,
         "sampler_loss_evaluations": getattr(sampler, "n_loss_evaluations", None),
+        "sampler_mean_ess": (float(np.mean(sampler.ess)) if getattr(sampler, "ess", None) else None),
         "seconds": time.time() - start,
         "history": history,
     }
@@ -418,7 +437,10 @@ def make_sampler(cfg):
                                steps_per_update=cfg.gfn_steps_per_update,
                                explore=cfg.gfn_explore,
                                replay_k=cfg.gfn_replay_k, replay_frac=cfg.gfn_replay_frac,
-                               anneal_from=cfg.gfn_anneal_from, explore_end=cfg.gfn_explore_end)
+                               anneal_from=cfg.gfn_anneal_from, explore_end=cfg.gfn_explore_end,
+                               focus=cfg.gfn_focus, mcmc_rows=cfg.gfn_mcmc_rows,
+                               mcmc_steps=cfg.gfn_mcmc_steps, features=cfg.gfn_features,
+                               log_s0_over_k=math.log(cfg.S0 / cfg.K), reweight=cfg.gfn_reweight)
     if cfg.method == "dro_mcmc":
         return MCMCSampler(cfg.mcmc_steps)
     if cfg.method == "dro_wrap":
@@ -458,13 +480,25 @@ def add_gfn_arguments(parser):
     parser.add_argument("--gfn-anneal-from", type=float, default=None, help="dro_gfn: start temperature")
     parser.add_argument("--gfn-explore", type=float, default=0.1, help="dro_gfn: initial exploration")
     parser.add_argument("--gfn-explore-end", type=float, default=None, help="dro_gfn: final exploration")
+    parser.add_argument("--gfn-pretrain-steps", type=int, default=2000, help="dro_gfn: steps against the ERM hedger")
+    parser.add_argument("--gfn-steps-per-update", type=int, default=1, help="dro_gfn: steps after each hedger update")
+    parser.add_argument("--gfn-focus", action="store_true", help="dro_gfn: update on the hedger's current windows")
+    parser.add_argument("--gfn-mcmc-rows", type=int, default=0, help="dro_gfn: MCMC chains filling the buffer per step")
+    parser.add_argument("--gfn-mcmc-steps", type=int, default=0, help="dro_gfn: Metropolis-Hastings steps per chain")
+    parser.add_argument("--gfn-features", default="raw", choices=["raw", "local"],
+                        help="dro_gfn: policy state; local adds moneyness, time left and BS greeks")
+    parser.add_argument("--gfn-reweight", action="store_true",
+                        help="dro_gfn: importance weights R(a)/q(a) on the samples")
 
 
 def gfn_options(args):
     """TrainConfig fields of the dro_gfn exploration aids, from add_gfn_arguments."""
     return dict(gfn_replay_k=args.gfn_replay_k, gfn_replay_frac=args.gfn_replay_frac,
                 gfn_anneal_from=args.gfn_anneal_from, gfn_explore=args.gfn_explore,
-                gfn_explore_end=args.gfn_explore_end)
+                gfn_explore_end=args.gfn_explore_end, gfn_pretrain_steps=args.gfn_pretrain_steps,
+                gfn_steps_per_update=args.gfn_steps_per_update, gfn_focus=args.gfn_focus,
+                gfn_mcmc_rows=args.gfn_mcmc_rows, gfn_mcmc_steps=args.gfn_mcmc_steps,
+                gfn_features=args.gfn_features, gfn_reweight=args.gfn_reweight)
 
 
 def main():

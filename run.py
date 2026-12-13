@@ -16,6 +16,10 @@ Usage:
     python run.py --loss one_sided --seeds 42 43 44 --temps 2   # variant at the chosen temperature
     python run.py --temps 5 --methods dro_gfn --gfn-replay-k 4 --gfn-anneal-from 20 --gfn-explore 0.3 --gfn-explore-end 0
                                                         # GFlowNet with replay buffer and annealing
+    python run.py --temps 5 --methods dro_gfn --gfn-replay-k 4 --gfn-mcmc-rows 16 --gfn-mcmc-steps 20 \
+        --gfn-focus --gfn-steps-per-update 8           # + MCMC filling, training on the attacked windows
+    python run.py --temps 5 --methods dro_gfn --gfn-features local --gfn-reweight
+                                                        # hedging-aware state + importance weights R/q
 """
 
 import argparse
