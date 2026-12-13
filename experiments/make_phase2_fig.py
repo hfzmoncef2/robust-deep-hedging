@@ -10,7 +10,6 @@ import numpy as np
 import pandas as pd
 
 METHODS = [("dro_exact", "DRO exact"), ("dro_mcmc", "DRO MCMC"), ("dro_gfn", "DRO GFlowNet"),
-           ("dro_gfn_replay4_anneal20_xend0", "DRO GFlowNet (replay + annealing)"),
            ("prior", "Prior (no adversary)"), ("dro_wrap", "DRO WRAP"),
            ("erm_ft", "ERM fine-tuned"), ("black_scholes", "Black-Scholes")]
 PANELS = [("shortfall_cvar95", "Shortfall CVaR$_{95}$ (clean)"),
@@ -33,7 +32,14 @@ def main():
     p.add_argument("--out", default="figures/phase2_robustness")
     a = p.parse_args()
     df = pd.read_csv(a.csv)
-    methods = [(m, n) for m, n in METHODS if m in set(df.method)]  # skip methods not run yet
+    present = set(df.method)
+    methods = []
+    for m, n in METHODS:  # skip methods not run yet
+        if m in present:
+            methods.append((m, n))
+        if m == "dro_gfn":  # GFlowNet variants with exploration aids, e.g. dro_gfn_replay4_anneal20_explore0.3to0
+            methods += [(v, "DRO GFlowNet (" + v[len("dro_gfn_"):].replace("_", ", ") + ")")
+                        for v in sorted(present) if v.startswith("dro_gfn_")]
 
     fig, axes = plt.subplots(1, len(PANELS), figsize=(11, 0.45 * len(methods) + 0.8), sharey=True)
     y = np.arange(len(methods))[::-1]
