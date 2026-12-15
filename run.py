@@ -30,6 +30,7 @@ from dataclasses import replace
 
 from src.evaluate import (
     ATTACK_TEMPS,
+    N_ATTACK,
     BlackScholes,
     evaluate_all,
     save_evaluation,
@@ -79,13 +80,13 @@ def ensure_data(scenario, seed):
         subprocess.run(cmd, check=True)
 
 
-def run_seed(scenario, seed, temps, loss="squared", methods=TEMP_METHODS, gfn=None):
+def run_seed(scenario, seed, temps, loss="squared", methods=TEMP_METHODS, gfn=None, D=2, n_attack=N_ATTACK):
     """Train and evaluate every method for one seed. Returns the paths of the evaluation files.
 
     gfn: TrainConfig fields of the dro_gfn exploration aids (gfn_options); dro_gfn with
     aids is reported under its suffixed name, e.g. dro_gfn_replay4_anneal20_explore0.3to0.
     """
-    base = TrainConfig(scenario=scenario, seed=seed, loss=loss, **(gfn or {}))
+    base = TrainConfig(scenario=scenario, seed=seed, loss=loss, D=D, **(gfn or {}))
     ensure_data(scenario, seed)
     data = load_data(base)
     cal = load_calibration()
@@ -113,7 +114,7 @@ def run_seed(scenario, seed, temps, loss="squared", methods=TEMP_METHODS, gfn=No
             t: make_target(cal, base.D, t, make_loss_fn(model, loss), f_scale)
             for t in ATTACK_TEMPS
         }
-        metrics = evaluate_all(model, data, targets, loss)
+        metrics = evaluate_all(model, data, targets, loss, n_attack=n_attack)
         first = next(iter(targets.values()))
         info = {
             "scenario": scenario,
@@ -124,10 +125,11 @@ def run_seed(scenario, seed, temps, loss="squared", methods=TEMP_METHODS, gfn=No
             "D": base.D,
             "eps": first.epsilon,
             "f_scale": f_scale,
+            "n_attack": n_attack,
         }
         name = f"eval_{scenario}_seed{seed}_{method}_{loss}" + (
             "" if temp is None else f"_temp{temp:g}"
-        )
+        ) + ("" if base.D == 2 else f"_D{base.D}")
         path = OUT_DIR / f"{name}.json"
         save_evaluation(metrics, info, path)
         files.append(path)
@@ -166,13 +168,17 @@ def main():
     parser.add_argument("--temps", type=float, nargs="+", default=list(TEMPS))
     parser.add_argument("--loss", default="squared", choices=list(LOSSES))
     parser.add_argument("--methods", nargs="+", default=list(TEMP_METHODS), choices=list(TEMP_METHODS))
+    parser.add_argument("--D", type=int, default=2, help="jump budget of the adversary")
+    parser.add_argument("--n-attack", type=int, default=N_ATTACK,
+                        help="windows per split for the attacked metrics (exact enumeration)")
     add_gfn_arguments(parser)
     args = parser.parse_args()
 
     files = []
     for seed in args.seeds:
         start = time.time()
-        files += run_seed(args.scenario, seed, args.temps, args.loss, args.methods, gfn_options(args))
+        files += run_seed(args.scenario, seed, args.temps, args.loss, args.methods, gfn_options(args),
+                          D=args.D, n_attack=args.n_attack)
         print(f"seed {seed}: {(time.time() - start) / 60:.1f} min")
     best = summarize(files)
     print(f"Temperatures chosen on validation (CVaR 95% of -PL): {best}")
