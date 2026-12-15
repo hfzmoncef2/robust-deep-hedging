@@ -181,6 +181,22 @@ robust-deep-hedging/
 └── run.py                   # reproduces the results of the report
 ```
 
+## Results
+
+| Phase 2, far-future test block, 5 seeds | Clean shortfall CVaR95 vs ERM | Attacked (temp 5) |
+|---|---|---|
+| DRO exact, D = 2 | -8.6 % | -19.2 % |
+| DRO GFlowNet+ (hedging-aware state + importance weights), D = 2 | -7.5 % | -13.8 % |
+| DRO MCMC, D = 2 | -5.8 % | -11.4 % |
+| DRO GFlowNet+, D = 3 | -7.8 % | -13.4 % |
+| DRO MCMC, D = 3 | -5.9 % | -10.7 % |
+| ERM fine-tuned (no adversary) | +1.5 % | +1.6 % |
+
+Figures in `figures/`: `phase1_accuracy`, `phase1_scaling`, `phase1_amortization`, `phase2_robustness`, `gfn_ablation`, `adversary_example`.
+
+Phase 2 at D = 3:
+`python run.py --seeds 42 43 44 45 46 --temps 5 --D 3 --n-attack 200 --methods dro_mcmc dro_gfn --gfn-features local --gfn-reweight --gfn-pretrain-steps 8000`
+
 ## Status
 
 | Step | Status |

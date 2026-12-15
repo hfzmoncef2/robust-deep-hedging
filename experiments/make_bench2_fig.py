@@ -8,8 +8,8 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import pandas as pd
 
-STYLE = {"MCMC": ("#257de0", "o"), "IS": ("#f47230", "s"), "GFN": ("#00b894", "^"), "WRAP": ("#888888", "D")}
-NAMES = {"MCMC": "MCMC", "IS": "IS", "GFN": "GFlowNet (B)", "WRAP": "proj. WRAP"}
+STYLE = {"MCMC": ("#257de0", "o"), "IS": ("#f47230", "s"), "GFN": ("#f2a600", "^"), "WRAP": ("#888888", "D")}
+NAMES = {"MCMC": "MCMC", "IS": "IS", "GFN": "GFlowNet (B, amortized)", "WRAP": "proj. WRAP"}
 PANELS = [("tv", "TV to $P^\\star$"), ("relative_gradient_error", "Relative gradient error")]
 
 
