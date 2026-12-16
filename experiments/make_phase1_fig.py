@@ -21,7 +21,7 @@ style = {  # fixed categorical order; marker + line style as secondary encoding
 }
 metrics = [("tv", "Total variation to $P^\\star$"), ("relative_gradient_error", "Relative gradient error")]
 plt.rcParams.update({"font.size": 8, "axes.spines.top": False, "axes.spines.right": False})
-fig, axes = plt.subplots(2, 2, figsize=(5.5, 4.0), sharex=True, sharey="row")
+fig, axes = plt.subplots(2, 2, figsize=(5.5, 3.6), sharex=True, sharey="row")
 for j, temp in enumerate([2.0, 5.0]):
     for i, (metric, label) in enumerate(metrics):
         ax = axes[i, j]
@@ -32,6 +32,7 @@ for j, temp in enumerate([2.0, 5.0]):
                         ls=ls, lw=2, ms=5, capsize=2, label=name)
         ax.set_xscale("log", base=2)
         ax.set_xticks([1024, 4096, 16384], ["1k", "4k", "16k"])
+        ax.set_xlim(1024 / 1.35, 16384 * 1.35)  # start at 1k: no empty left half
         ax.set_ylim(0, 1.05)
         ax.grid(axis="y", color="#e6e6e6", lw=0.6)
         if i == 0:
@@ -41,9 +42,7 @@ for j, temp in enumerate([2.0, 5.0]):
         if i == 1:
             ax.set_xlabel("hedger evaluations per window")
 axes[0, 1].legend(frameon=False, fontsize=7, loc="upper right")
-fig.text(0.01, 0.005, "D = 2 (4,006 paths), frozen ERM hedger, 10 validation windows, 2 seeds (bars: std over seeds).\n"
-         "Amortized GFN: one network trained on training windows, cost per window = total / 10.", fontsize=6, color="#555555")
-fig.tight_layout(rect=(0, 0.05, 1, 1))
+fig.tight_layout()
 import os
 os.makedirs("figures", exist_ok=True)
 fig.savefig("figures/phase1_accuracy.pdf")
