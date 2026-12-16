@@ -8,8 +8,10 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import pandas as pd
 
-STYLE = {"MCMC": ("#257de0", "o"), "IS": ("#f47230", "s"), "GFN": ("#f2a600", "^"), "WRAP": ("#888888", "D")}
-NAMES = {"MCMC": "MCMC", "IS": "IS", "GFN": "GFlowNet (B, amortized)", "WRAP": "proj. WRAP"}
+# same colours and line styles as the benchmark-1 figure (amortized GFlowNet: yellow, dashed)
+STYLE = {"MCMC": ("#257de0", "o", "-"), "IS": ("#f47230", "s", "-"), "GFN": ("#f2a600", "D", "--"),
+         "WRAP": ("#888888", "v", "-")}
+NAMES = {"MCMC": "MCMC", "IS": "IS", "GFN": "GFlowNet (B)", "WRAP": "proj. WRAP"}
 PANELS = [("tv", "TV to $P^\\star$"), ("relative_gradient_error", "Relative gradient error")]
 
 
@@ -22,11 +24,11 @@ def main():
     df = df[df.benchmark.astype(str) == "2"]
     fig, axes = plt.subplots(1, 2, figsize=(3.6, 1.9), sharex=True)
     for ax, (metric, title) in zip(axes, PANELS):
-        for method, (color, marker) in STYLE.items():
+        for method, (color, marker, ls) in STYLE.items():
             d = df[(df.method == method) & (df.metric == metric)].sort_values("D")
             if d.empty:
                 continue
-            ax.errorbar(d.D, d["mean"], yerr=d.std_seed.fillna(0), color=color, marker=marker, ms=3.5, lw=1.3,
+            ax.errorbar(d.D, d["mean"], yerr=d.std_seed.fillna(0), color=color, marker=marker, ls=ls, ms=3.5, lw=1.3,
                         capsize=2, label=NAMES[method])
         ax.set_title(title, fontsize=8)
         ax.set_xlabel("jump budget $D$", fontsize=7)
