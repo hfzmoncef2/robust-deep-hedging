@@ -207,7 +207,15 @@ python -m src.jumps
 python -m src.simulate --scenario wrap_only --seed 42      # repeat for seeds 43-46 (run.py also simulates missing data)
 ```
 
-**Phase 1** (frozen ERM hedger; train it first with `python -m src.train --scenario wrap_only --method erm --seed 42`):
+**Phase 1** (frozen ERM hedger; train it first with `python -m src.train --scenario wrap_only --method erm --seed 42`).
+The benchmark numbers of the script are not those of the report:
+
+| Report | Script (`--benchmarks`) |
+|---|---|
+| Benchmark 1 (accuracy vs budget, Fig. 3) | benchmarks 1 and 3 |
+| Benchmark 2 (larger budgets D, Fig. 4) | benchmark 2 |
+| Benchmark 3 (amortization, Fig. 5) | benchmark 4 |
+
 
 ```bash
 python -m experiments.prepare_phase1_data --dataset simulated --out data/phase1
@@ -217,8 +225,12 @@ python -m experiments.phase1_benchmark $COMMON --benchmarks 1 --accuracy-D 2 --w
 python -m experiments.phase1_benchmark $COMMON --benchmarks 1 --accuracy-D 2 --windows 10 --budgets 1024 4096 16384 --temperatures 5 --out results/phase1_temp5
 # Benchmark 2: larger budgets D = 1..4, 16k evaluations per window (Fig. 4)
 python -m experiments.phase1_benchmark $COMMON --benchmarks 2 --Ds 1 2 3 4 --windows 10 --scalability-budget 16384 --exact-limit 3000000 --temperatures 2 --out results/phase1_bench2
-# Benchmark 3: amortization on 100 unseen windows (Fig. 5)
-python -m experiments.phase1_benchmark $COMMON --benchmarks 3 --generalization-windows 100 --budgets 1024 4096 16384 --temperatures 2 --out results/phase1_bench3
+# Benchmark 3 of the report (benchmark 4 of the script): amortization on 100 unseen windows (Fig. 5)
+python -m experiments.phase1_benchmark --train data/phase1/train.npy --val data/phase1/val.npy \
+  --checkpoint results/phase2/wrap_only_seed42_erm.pt --calibration results/calibration.json \
+  --benchmarks 4 --generalization-D 2 --windows 10 --generalization-windows 100 \
+  --amortization-budgets 1024 4096 16384 --temperature 2 --seeds 42 43 --samples 10000 \
+  --target-tv 0.1 0.2 0.3 --out results/phase1_bench4
 ```
 
 **Phase 2** (robust training, seeds 42-46, `lam * eps = 5`; each command also trains ERM, the controls and evaluates every model):
@@ -240,12 +252,13 @@ python run.py --temps 5 --D 3 --n-attack 200 --methods dro_mcmc dro_gfn --gfn-fe
 python experiments/make_adversary_fig.py                                    # Fig. 2, adversary_example
 python experiments/make_phase1_fig.py results/phase1/summary.csv results/phase1_temp5/summary.csv   # Fig. 3, phase1_accuracy
 python experiments/make_bench2_fig.py results/phase1_bench2/summary.csv     # Fig. 4, phase1_scaling
+python experiments/make_amortization_fig.py                                 # Fig. 5, phase1_amortization
 python experiments/make_time_fig.py --d2 results/phase2/summary_all_temp5.csv results/phase2/summary_mcmc80.csv \
     --d3 results/phase2/summary_D3.csv                                      # Fig. 6, phase2_time
 python experiments/make_gfn_ablation_fig.py --csv results/phase2/summary_all_temp5.csv --panels shortfall_cvar95 --width 3.6   # Fig. 7
 ```
 
-Fig. 1 is drawn in LaTeX; Fig. 5 (`phase1_amortization`) comes from the Benchmark 3 summary.
+Fig. 1 is drawn in LaTeX. In Fig. 5, the cumulative cost of the GFlowNet includes its initial training budget once.
 
 Run the tests (159 tests):
 
