@@ -253,6 +253,10 @@ Run the tests (159 tests):
 python -m pytest tests/
 ```
 
+## Intended use
+
+The adversary is a defensive stress-testing tool: it needs full access to the hedger's loss, so it is meant to be run by an institution on its own model, to find and reduce its weaknesses. It must not be used to target another party's hedging strategy; deliberately moving prices to cause losses is market manipulation under the EU Market Abuse Regulation (No 596/2014).
+
 ## Acknowledgements
 
 The Heston simulator in `src/simulate.py` is adapted from the code of WRAP (Schneider, Looser, Garin, Liu and Kuhn, arXiv:2610.07162, 2026), released under the MIT license (see `third_party/WRAP_LICENSE`). Without jumps, it reproduces WRAP's paths exactly: `wrap_only` is WRAP's `joint` scenario and `vol_only` its `vol_drift` scenario.
