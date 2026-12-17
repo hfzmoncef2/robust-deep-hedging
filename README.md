@@ -12,7 +12,7 @@ Our idea is to train the hedger against an **adversary**. The adversary takes 30
 
 Sampling from this distribution is hard: with 30 days and 3 jump sizes, a path already has 4,006 possible perturbations for `D = 2`, and more than 100,000 for `D = 3`. We use a **GFlowNet**, a neural network that builds a scenario day by day and learns to produce each scenario with the right probability. The central question of the project:
 
-> Does a GFlowNet sample these adversarial scenarios more accurately, for the same computational cost, than classical methods (MCMC, importance sampling) or a fast first-order method (projected WRAP)? And does it make the hedger more robust when the market changes?
+> Can an amortized GFlowNet sample the adversary well enough to train robust hedgers, and how does it compare with exact sampling, MCMC, importance sampling and a fast first-order method (projected WRAP)?
 
 ## How it works
 
@@ -30,7 +30,7 @@ Sampling from this distribution is hard: with 30 days and 3 jump sizes, a path a
 3. **Hedger.** A small neural network that decides each day how much of the underlying to hold, trained first without perturbations (`src/hedger.py`).
 4. **Phase 1, auditor.** The hedger is frozen, and each method (GFlowNet, MCMC, importance sampling, projected WRAP) samples its failure modes. For small budgets, every perturbation can be listed, so we know the exact target distribution and can measure each method's error (`src/enumerate_paths.py`).
 5. **Phase 2, robust training.** The hedger and the sampler are trained alternately, and compared with standard training and with WRAP.
-6. **Evaluation.** Tail risk (CVaR 95%) of the hedging loss on the validation and test blocks, over 5 seeds; then a check on real S&P 500 data, including the 2008–2009 and 2020 crises.
+6. **Evaluation.** Shortfall CVaR 95% of the hedging P&L on the validation and test blocks, clean and under the exact adversary, over 5 paired seeds, together with the wall-clock training time of each method. Real S&P 500 test data (including the 2008 and 2020 crises) are left for future work.
 
 ## Installation
 
@@ -153,9 +153,9 @@ python experiments/make_phase2_fig.py                                # reads res
 robust-deep-hedging/
 ├── data/                    # downloaded and simulated data (not committed)
 ├── experiments/             # Phase 1 benchmark, data preparation and figure scripts
-├── figures/                 # report figures (phase1_accuracy, phase2_robustness)
+├── figures/                 # report figures (Fig. 2 to 7)
 ├── notebooks/               # exploration and figures
-├── results/                 # calibration and experiment outputs (not committed)
+├── results/                 # experiment outputs (only the Phase 2 summaries are committed)
 ├── src/
 │   ├── data.py              # S&P 500 download, returns, 30-day windows
 │   ├── jumps.py             # jump detection and calibration of J, D and epsilon
@@ -183,40 +183,79 @@ robust-deep-hedging/
 
 ## Results
 
-| Phase 2, far-future test block, 5 seeds | Clean shortfall CVaR95 vs ERM | Attacked (temp 5) |
-|---|---|---|
-| DRO exact, D = 2 | -8.6 % | -19.2 % |
-| DRO GFlowNet+ (hedging-aware state + importance weights), D = 2 | -7.5 % | -13.8 % |
-| DRO MCMC, D = 2 | -5.8 % | -11.4 % |
-| DRO GFlowNet+, D = 3 | -7.8 % | -13.4 % |
-| DRO MCMC, D = 3 | -5.9 % | -10.7 % |
-| ERM fine-tuned (no adversary) | +1.5 % | +1.6 % |
+| Phase 2, far-future test block, 5 seeds | Clean shortfall CVaR95 vs ERM | Attacked (temp 5) | Training time per run |
+|---|---|---|---|
+| DRO exact, D = 2 | -8.6 % | -19.2 % | 142 s |
+| DRO GFlowNet+ (hedging-aware state + importance weights), D = 2 | -7.5 % | -13.8 % | 78 s |
+| DRO MCMC, 80-step chains (equal time), D = 2 | -7.0 % | -13.6 % | 78 s |
+| DRO MCMC, 50-step chains, D = 2 | -5.8 % | -11.4 % | 53 s |
+| DRO GFlowNet (naive), D = 2 | -1.6 % | | 18 s |
+| Random jumps (prior), D = 2 | -1.2 % | | 4 s |
+| DRO GFlowNet+, D = 3 | -7.8 % | -13.4 % | 75 s |
+| DRO MCMC (50 steps), D = 3 | -5.9 % | -10.7 % | 46 s |
+| ERM fine-tuned (no adversary) | +1.5 % | +1.6 % | 1 s |
 
-Figures in `figures/`: `phase1_accuracy`, `phase1_scaling`, `phase1_amortization`, `phase2_robustness`, `gfn_ablation`, `adversary_example`.
+Times are wall-clock training times on one laptop CPU. The result summaries used by the report are in `results/phase2/` (`summary_all_temp5.csv`, `summary_D3.csv`, `summary_mcmc80.csv`).
 
-Phase 2 at D = 3:
-`python run.py --seeds 42 43 44 45 46 --temps 5 --D 3 --n-attack 200 --methods dro_mcmc dro_gfn --gfn-features local --gfn-reweight --gfn-pretrain-steps 8000`
+## Reproducing the report
 
-## Status
+Data and calibration (S&P 500 download, jump calibration, simulated markets):
 
-| Step | Status |
-|---|---|
-| Data pipeline (`data.py`) | done |
-| Adversary calibration (`jumps.py`) | done |
-| Synthetic markets (`simulate.py`) | done |
-| Shared interface for samplers and training (`adversary.py`) | done |
-| Hedger and Black–Scholes reference (`hedger.py`) | done (price input S_t / S0) |
-| Exact enumeration for small budgets (`enumerate_paths.py`) | done |
-| GFlowNet (`samplers/gflownet.py`) | done, validated against exact enumeration; exploration aids (replay buffer, annealing, MCMC filling) done and tested, off by default (`experiments/gfn_exploration.py`); in Phase 2 also MCMC filling of the buffer, training on the windows being attacked (`--gfn-focus`) and more steps per hedger update (`--gfn-steps-per-update`); a hedging-aware state for the policy (`--gfn-features local`: moneyness, time left, Black-Scholes delta, gamma and replication error of each jump) and importance weights $R(a)/q(a)$ on its samples (`--gfn-reweight`). `experiments/gfn_amortization.py` measures how well one GFlowNet learns $P^\star$ across windows (raw versus local state) on unseen windows |
-| MCMC, importance sampling, projected WRAP | done |
-| Phase 1 (`experiments/phase1_benchmark.py`, `metrics.py`) | done for `D = 2`, temperatures 2 and 5; larger `D` and amortized generalization in progress |
-| Phase 2, robust training (`train.py`, `samplers/`) | done, 5 seeds, `experiments/make_phase2_fig.py`: ERM, `erm_ft`, random jumps, `dro_fixed`, `dro_exact`, `dro_gfn`, `dro_mcmc`, `dro_wrap` (`D = 2`), all through `Target` |
-| Evaluation (`evaluate.py`, `run.py`) | done: clean and attacked metrics, Black–Scholes reference |
-| Report | in progress |
+```bash
+python -m src.data
+python -m src.jumps
+python -m src.simulate --scenario wrap_only --seed 42      # repeat for seeds 43-46 (run.py also simulates missing data)
+```
+
+**Phase 1** (frozen ERM hedger; train it first with `python -m src.train --scenario wrap_only --method erm --seed 42`):
+
+```bash
+python -m experiments.prepare_phase1_data --dataset simulated --out data/phase1
+COMMON="--train data/phase1/train.npy --val data/phase1/val.npy --checkpoint results/phase2/wrap_only_seed42_erm.pt --calibration results/calibration.json --seeds 42 43"
+# Benchmark 1: accuracy vs budget, D = 2, temperatures 2 and 5 (Fig. 3)
+python -m experiments.phase1_benchmark $COMMON --benchmarks 1 --accuracy-D 2 --windows 10 --budgets 1024 4096 16384 --temperatures 2 --out results/phase1
+python -m experiments.phase1_benchmark $COMMON --benchmarks 1 --accuracy-D 2 --windows 10 --budgets 1024 4096 16384 --temperatures 5 --out results/phase1_temp5
+# Benchmark 2: larger budgets D = 1..4, 16k evaluations per window (Fig. 4)
+python -m experiments.phase1_benchmark $COMMON --benchmarks 2 --Ds 1 2 3 4 --windows 10 --scalability-budget 16384 --exact-limit 3000000 --temperatures 2 --out results/phase1_bench2
+# Benchmark 3: amortization on 100 unseen windows (Fig. 5)
+python -m experiments.phase1_benchmark $COMMON --benchmarks 3 --generalization-windows 100 --budgets 1024 4096 16384 --temperatures 2 --out results/phase1_bench3
+```
+
+**Phase 2** (robust training, seeds 42-46, `lam * eps = 5`; each command also trains ERM, the controls and evaluates every model):
+
+```bash
+python run.py --temps 5 --methods dro_exact dro_gfn dro_mcmc dro_wrap                                  # D = 2, main methods
+python run.py --temps 5 --methods dro_gfn --gfn-pretrain-steps 8000                                    # ablation: longer pretraining
+python run.py --temps 5 --methods dro_gfn --gfn-pretrain-steps 8000 --gfn-features local               # ablation: + hedging-aware state
+python run.py --temps 5 --methods dro_gfn --gfn-pretrain-steps 8000 --gfn-features local --gfn-reweight # GFlowNet+
+python run.py --temps 5 --methods dro_mcmc --mcmc-steps 80                                             # MCMC at equal wall-clock time
+python run.py --temps 5 --D 3 --n-attack 200 --methods dro_mcmc dro_gfn --gfn-features local --gfn-reweight --gfn-pretrain-steps 8000
+```
+
+`run.py` rewrites `results/phase2/summary_all.csv` at each call; copy it after each run (we kept `summary_all_temp5.csv`, `summary_D3.csv` and `summary_mcmc80.csv`).
+
+**Figures** of the report (`figures/`):
+
+```bash
+python experiments/make_adversary_fig.py                                    # Fig. 2, adversary_example
+python experiments/make_phase1_fig.py results/phase1/summary.csv results/phase1_temp5/summary.csv   # Fig. 3, phase1_accuracy
+python experiments/make_bench2_fig.py results/phase1_bench2/summary.csv     # Fig. 4, phase1_scaling
+python experiments/make_time_fig.py --d2 results/phase2/summary_all_temp5.csv results/phase2/summary_mcmc80.csv \
+    --d3 results/phase2/summary_D3.csv                                      # Fig. 6, phase2_time
+python experiments/make_gfn_ablation_fig.py --csv results/phase2/summary_all_temp5.csv --panels shortfall_cvar95 --width 3.6   # Fig. 7
+```
+
+Fig. 1 is drawn in LaTeX; Fig. 5 (`phase1_amortization`) comes from the Benchmark 3 summary.
+
+Run the tests (159 tests):
+
+```bash
+python -m pytest tests/
+```
 
 ## Acknowledgements
 
-The Heston simulator in `src/simulate.py` is adapted from the code of WRAP (Schneider, Looser, Garin, Liu and Kuhn, NeurIPS 2026, arXiv:2610.07162), released under the MIT license (see `third_party/WRAP_LICENSE`). Without jumps, it reproduces WRAP's paths exactly: `wrap_only` is WRAP's `joint` scenario and `vol_only` its `vol_drift` scenario.
+The Heston simulator in `src/simulate.py` is adapted from the code of WRAP (Schneider, Looser, Garin, Liu and Kuhn, arXiv:2610.07162, 2026), released under the MIT license (see `third_party/WRAP_LICENSE`). Without jumps, it reproduces WRAP's paths exactly: `wrap_only` is WRAP's `joint` scenario and `vol_only` its `vol_drift` scenario.
 
 ## Team
 
