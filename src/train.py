@@ -114,6 +114,8 @@ class TrainConfig:
 
     def gfn_suffix(self):
         """Name suffix of dro_gfn with exploration aids, '' otherwise (keeps the old files apart)."""
+        if self.method == "dro_mcmc":  # longer chains are reported under their own name
+            return f"_steps{self.mcmc_steps}" if self.mcmc_steps != 50 else ""
         if self.method != "dro_gfn":
             return ""
         out = f"_replay{self.gfn_replay_k}" if self.gfn_replay_k else ""
@@ -475,6 +477,7 @@ def run(cfg, out_dir=OUT_DIR):
 
 def add_gfn_arguments(parser):
     """Command-line options of the dro_gfn exploration aids (shared with run.py)."""
+    parser.add_argument("--mcmc-steps", type=int, default=50, help="dro_mcmc: Metropolis-Hastings steps per chain")
     parser.add_argument("--gfn-replay-k", type=int, default=0, help="dro_gfn: replay buffer size per window")
     parser.add_argument("--gfn-replay-frac", type=float, default=0.5, help="dro_gfn: replayed share of a batch")
     parser.add_argument("--gfn-anneal-from", type=float, default=None, help="dro_gfn: start temperature")
@@ -493,7 +496,7 @@ def add_gfn_arguments(parser):
 
 def gfn_options(args):
     """TrainConfig fields of the dro_gfn exploration aids, from add_gfn_arguments."""
-    return dict(gfn_replay_k=args.gfn_replay_k, gfn_replay_frac=args.gfn_replay_frac,
+    return dict(mcmc_steps=args.mcmc_steps, gfn_replay_k=args.gfn_replay_k, gfn_replay_frac=args.gfn_replay_frac,
                 gfn_anneal_from=args.gfn_anneal_from, gfn_explore=args.gfn_explore,
                 gfn_explore_end=args.gfn_explore_end, gfn_pretrain_steps=args.gfn_pretrain_steps,
                 gfn_steps_per_update=args.gfn_steps_per_update, gfn_focus=args.gfn_focus,

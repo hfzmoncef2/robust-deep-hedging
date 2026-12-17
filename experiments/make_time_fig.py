@@ -19,12 +19,12 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-NAMES = {"dro_exact": "Exact", "dro_gfn_pre8000_local_is": "GFlowNet$^+$", "dro_mcmc": "MCMC",
+NAMES = {"dro_exact": "Exact", "dro_gfn_pre8000_local_is": "GFlowNet$^+$", "dro_mcmc": "MCMC", "dro_mcmc_steps80": "MCMC, 80 steps",
          "dro_gfn": "GFlowNet", "prior": "Prior", "dro_wrap": "Proj. WRAP", "erm_ft": "ERM-FT"}
-COLORS = {"dro_exact": "#1b4f9c", "dro_gfn_pre8000_local_is": "#f2a600", "dro_mcmc": "#257de0",
+COLORS = {"dro_exact": "#1b4f9c", "dro_gfn_pre8000_local_is": "#f2a600", "dro_mcmc": "#257de0", "dro_mcmc_steps80": "#8fbff2",
           "dro_gfn": "#00b894", "prior": "#9aa0a6", "dro_wrap": "#555555", "erm_ft": "#c4c4c4"}
 OFFSETS = {"erm_ft": (6, -2, "left"), "dro_wrap": (6, -2, "left"), "prior": (-6, 2, "right"),
-           "dro_gfn": (-6, 3, "right"), "dro_mcmc": (-8, 3, "right"), "dro_gfn_pre8000_local_is": (-7, -3, "right"),
+           "dro_gfn": (-6, 3, "right"), "dro_mcmc": (-8, 3, "right"), "dro_mcmc_steps80": (6, 2, "left"), "dro_gfn_pre8000_local_is": (-7, -3, "right"),
            "dro_exact": (-6, -5, "right")}
 TAG = re.compile(r"^(?P<scen>.+)_seed(?P<seed>\d+)_(?P<method>.+?)(?:_expect)?_D(?P<D>\d+)(?:_temp(?P<temp>[\d.]+))?$")
 
@@ -61,15 +61,16 @@ def cvar_change(df, method, split="test_far", metric="shortfall_cvar95"):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--d2", required=True)
+    p.add_argument("--d2", required=True, nargs="+", help="one or more summary files at D=2 (merged)")
     p.add_argument("--d3", required=True)
     p.add_argument("--folder", default="results/phase2")
     p.add_argument("--out", default="figures/phase2_time")
     a = p.parse_args()
     times = training_minutes(a.folder)
     rows = []
-    for D, path in [(2, a.d2), (3, a.d3)]:
-        df = pd.read_csv(path)
+    for D, paths in [(2, a.d2), (3, [a.d3])]:
+        df = pd.concat([pd.read_csv(f) for f in paths]).drop_duplicates(
+            subset=["method", "seed", "split"], keep="first")
         for method in NAMES:
             c, t = cvar_change(df, method), times.get((method, D))
             if c is None or not t or (D == 3 and method == "erm_ft"):  # ERM-FT does not depend on D
